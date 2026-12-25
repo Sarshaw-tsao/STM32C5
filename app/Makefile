@@ -1,4 +1,4 @@
-# STM32C5 AM32 app v0.1. Needs arm-none-eabi-gcc on PATH.
+# STM32C5 AM32 app v0.2. Needs arm-none-eabi-gcc on PATH.
 # Copy-over: copy this whole app/ folder anywhere, make,
 # flash app.bin at 0x08004000 (or via configurator
 # passthrough). No patch, no upstream tree needed.

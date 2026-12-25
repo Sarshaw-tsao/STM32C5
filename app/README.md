@@ -1,4 +1,4 @@
-# STM32C5 AM32 App Firmware v0.1（bench bring-up）
+# STM32C5 AM32 App Firmware v0.2（bench bring-up）
 
 2026-12-26。Bootloader v0.2（`5dd0f3e1`）search/read/write
 已上板驗證功能正常後的第一版 app。Copy-over 方式：
@@ -12,11 +12,18 @@
   同一組共用腳位，EVB 與 C532EB 同一映像。
 - 64K 佈局：app 燒在 **0x08004000**（約 40 KB 上限），
   EEPROM/settings 在 0x0800E000 不動。版本字串
-  `AM32_STM32C5_APP_V0.1` 固定在 app+0x400。
+  `AM32_STM32C5_APP_V0.2` 固定在 app+0x800
+  （v0.2 .text 長大，版本字串由 +0x400 移至 +0x800）。
 - PA15 GPIO polling 解 DShot 幀（CRC 驗證、油門值、
   telemetry request bit）。DShot150/300 可靠；
   DShot600 是 polling 極限，可能掉幀，下一階段改
   TIM2_CH1 capture（PA15 AF1）。
+- v0.2 修 v0.1 上板「有 DShot、LED 亮比暗短、不隨
+  油門變」：該圖案與 bootloader 等待單閃（100 ms/秒）
+  無法區分，v0.2 開機先恆亮 1.5 秒作 app 已進入標記；
+  解幀接受雙向 DShot 反相 CRC（v0.1 全拒）、以幀間
+  idle gap 同步（v0.1 任意上升沿起抓會相位鎖死）、
+  polling loop 去除法（每 poll 除 48 吃脈寬預算）。
 - settings page 只做存在檢查，不寫入。
 - **不做**：gate driver、comparator、換相、馬達轉動、
   雙向 DShot telemetry TX、settings 寫入。
@@ -28,8 +35,10 @@
 
 | 看到 | 意義 |
 |---|---|
-| 開機三閃後進主圖案 | settings page 是空的（0xFF） |
-| 500 ms 亮 / 500 ms 滅 | 無有效 DShot（>500 ms 沒收到好幀） |
+| 開機恆亮 1.5 秒、滅 0.5 秒（一次） | app 已進入（v0.2 標記）；沒出現 = 還在 bootloader，先確認 CMD_RUN/跳轉 |
+| 之後三閃 | settings page 是空的（0xFF） |
+| 每 2 秒 1 閃（100 ms） | PA15 完全無訊號邊沿 |
+| 每 2 秒 3 閃 | 有邊沿但無 CRC 有效幀（速率不對/線反相/不是 DShot） |
 | 恆亮 | 收到 DShot、油門 0（telemetry request 時每秒短滅一下） |
 | 100/100 ms 快閃 | 收到 DShot、油門 > 0（馬達不會轉，輸出未配置） |
 | 100/100 ms 快閃且拔訊號不變 | fault |
@@ -56,11 +65,12 @@ configurator CMD_RUN 或直接以 app 向量啟動驗證；
 
 ## 驗證狀態
 
-- 本機 clang（arm-none-eabi / cortex-m33，
-  -Wall -Wextra -Werror）+ ld.lld link 通過：
-  app.bin 約 1.0 KB、SP 0x20010000、
-  reset 0x080040C7、版本字串在 +0x400。
-  未用 arm-none-eabi-gcc build、**未上板**。
+- v0.1 上板：有 DShot 但 LED 亮比暗短、不隨油門變
+  （KKo 回報），無法區分 app 無有效幀與未跳入 app。
+- v0.2 本機 clang（arm-none-eabi / cortex-m33，
+  -Wall -Wextra -Werror）+ ld.lld link 通過，
+  版本字串在 +0x800。未用 arm-none-eabi-gcc build、
+  **v0.2 未上板**。
 - 未確認：DShot600 polling 掉幀率、PA15 板上負載、
   LED 極性（沿用 active-high 假設）、settings
   結構（AM32 settings 欄位對齊是下一階段）、

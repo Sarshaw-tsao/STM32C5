@@ -30,11 +30,13 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   Bootloader v0.2 read/write 驗證版已備好（單閃版本
   標記、read/write 成功燈號、寫入安全門檻），
   上板 read/write 功能正常（KKo 回報）。
-- 2026-12-26：App firmware 初版 v0.1 已備好
-  （[app/](app/)，PA15 DShot 解碼 + LED 狀態、
-  copy-over 免 patch、app 0x08004000）。
+- 2026-12-26：App firmware 初版 v0.1 上板，有 DShot
+  但 LED 亮比暗短、不隨油門變。v0.2 已備好：開機
+  恆亮 1.5 秒 app 進入標記、雙向 DShot 反相 CRC、
+  幀間 gap 同步、polling 去除法、燈號計數編碼
+  （1 閃無邊沿/3 閃解幀失敗/恆亮油門 0/快閃油門>0）。
   Gate/comparator 腳位未定，不配置馬達輸出、
-  勿接馬達動力；未上板。
-- 下一步：app 上板判 LED/DShot → TIM2_CH1 capture
+  勿接馬達動力；v0.2 未上板。
+- 下一步：app v0.2 上板判燈號 → TIM2_CH1 capture
   + 雙向 telemetry → settings 結構 →
   gate/comparator 定案後進功率級；signature 定案。

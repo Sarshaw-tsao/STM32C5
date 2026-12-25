@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.1 bench bring-up
+/* AM32 app firmware, STM32C5 v0.2 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -15,7 +15,7 @@
  *     file name 0x0800DFE0, EEPROM/settings 0x0800E000.
  *   - SRAM capped 64 KB (C532EB limit).
  *
- * SAFETY / SCOPE OF v0.1:
+ * SAFETY / SCOPE OF v0.2:
  *   Gate-driver and comparator pins are NOT decided yet.
  *   This image configures NO motor outputs at all and
  *   cannot spin a motor. Do not connect motor power.
@@ -34,6 +34,21 @@
  * DShot600 (1.67 us/bit = 80 cycles) is attempted but
  * polling jitter may drop frames -- use TIM2_CH1 capture
  * (PA15 AF1) in the next stage for 600 + bidirectional.
+ *
+ * v0.2 (2026-12-26 bench: v0.1 LED bright shorter than
+ * dark, no throttle response): that pattern matches the
+ * bootloader v0.2 waiting blink (100 ms/s) as well as a
+ * no-valid-frame app, so v0.2 opens with an unmistakable
+ * 1.5 s solid startup marker -- if it never appears the
+ * app was never entered (still in bootloader). Decode
+ * fixes: accept bidirectional-DShot inverted CRC as well
+ * as normal CRC (FC with bidir enabled inverts it, v0.1
+ * rejected every such frame), sync capture to the
+ * inter-frame idle gap instead of any rising edge
+ * (mid-frame starts phase-locked onto the gap), and no
+ * division inside the polling loops (elapsed_us divided
+ * by 48 per poll, eating the DShot600/300 pulse budget).
+ * LED state is blink-count encoded (see led_update).
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -113,13 +128,14 @@ void MemManage_Handler(void)  { fault_blink(); }
 void UsageFault_Handler(void) { fault_blink(); }
 void NMI_Handler(void)        { fault_blink(); }
 
-/* Version marker at app+0x400 (0x08004400), same idea as
+/* Version marker at app+0x800 (0x08004800; moved from
+ * +0x400 in v0.2 when .text outgrew it), same idea as
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.1";
+static const char app_version[] = "AM32_STM32C5_APP_V0.2";
 
-/* ---- settings page: presence check only in v0.1 -------- */
+/* ---- settings page: presence check only in v0.2 -------- */
 static bool settings_present(void)
 {
     const volatile uint8_t *p =
@@ -134,44 +150,60 @@ static bool settings_present(void)
 static uint16_t last_throttle;      /* 0..2047 */
 static bool     last_telemetry_req __attribute__((used));
 /* reserved: bidirectional telemetry TX is next stage */
-static uint32_t last_frame_cycles;
+static volatile bool last_bidir_crc; /* debugger-visible */
+static uint32_t last_frame_cycles;  /* last CRC-valid frame */
+static uint32_t last_edge_cycles;   /* last rising edge seen */
 static bool     have_frame;
+static bool     have_edge;
 
-/* Wait for a rising edge; false on timeout. */
-static bool wait_rising(uint32_t timeout_us)
-{
-    uint32_t t0 = now_cycles();
-    while (sig_read()) {
-        if (elapsed_us(t0) > timeout_us) return false;
-    }
-    while (!sig_read()) {
-        if (elapsed_us(t0) > timeout_us) return false;
-    }
-    return true;
-}
-
-/* Capture one 16-bit DShot frame. Returns true only on
- * CRC-valid frame. Bit value from high-pulse width vs
- * bit period (1 = 75% high, 0 = 37.5% high). */
+/* Capture one 16-bit DShot frame, synced to the
+ * inter-frame idle gap: require the line low for >= 8 us
+ * (longer than any in-frame low: DShot150 bit-0 low is
+ * 4.17 us) before the first rising edge, so capture
+ * cannot phase-lock mid-frame. Tight loops compare raw
+ * cycles only -- no division per poll.
+ * Returns true only on a CRC-valid frame; normal and
+ * bidirectional (inverted) CRC both accepted. */
 static bool dshot_capture(void)
 {
     uint32_t high[16];
     uint32_t rise[16];
+    const uint32_t gap_cycles = 8UL * CYCLES_PER_US;
+    const uint32_t timeout_cycles = 3000UL * CYCLES_PER_US;
+    const uint32_t bit_timeout = 20UL * CYCLES_PER_US;
+    uint32_t t_start = now_cycles();
+    uint32_t low_since = t_start;
+    bool gap_seen = false;
 
-    if (!wait_rising(2000UL)) return false;
+    /* Phase 1: wait for idle gap, then frame start. */
+    for (;;) {
+        uint32_t now = now_cycles();
+        if (now - t_start > timeout_cycles) return false;
+        if (sig_read()) {
+            last_edge_cycles = now;
+            have_edge = true;
+            if (gap_seen) break;    /* frame start edge */
+            low_since = now;
+        } else {
+            if (now - low_since >= gap_cycles) gap_seen = true;
+        }
+    }
+
+    /* Phase 2: measure 16 high pulses. */
     for (int i = 0; i < 16; i++) {
         if (i > 0) {
-            /* wait next rising edge, frame-internal gap
-             * is < 1 bit period (<= 6.7 us at DShot150) */
             uint32_t t0 = now_cycles();
             while (!sig_read()) {
-                if (elapsed_us(t0) > 20UL) return false;
+                if (now_cycles() - t0 > bit_timeout)
+                    return false;
             }
         }
         rise[i] = now_cycles();
-        uint32_t t0 = now_cycles();
+        last_edge_cycles = rise[i];
+        have_edge = true;
+        uint32_t t0 = rise[i];
         while (sig_read()) {
-            if (elapsed_us(t0) > 20UL) return false;
+            if (now_cycles() - t0 > bit_timeout) return false;
         }
         high[i] = now_cycles() - rise[i];
     }
@@ -187,7 +219,13 @@ static bool dshot_capture(void)
     uint16_t crc = (uint16_t)(frame & 0xFU);
     uint16_t calc = (uint16_t)((value ^ (value >> 4) ^
                                 (value >> 8)) & 0xFU);
-    if (crc != calc) return false;
+    if (crc == calc) {
+        last_bidir_crc = false;
+    } else if (crc == (uint16_t)(~calc & 0xFU)) {
+        last_bidir_crc = true;  /* bidirectional DShot */
+    } else {
+        return false;
+    }
 
     last_throttle = (uint16_t)(value >> 1);
     last_telemetry_req = (value & 1U) != 0U;
@@ -196,31 +234,44 @@ static bool dshot_capture(void)
     return true;
 }
 
-/* ---- LED state reporting (one meaning per pattern) ----- */
-/* no valid DShot (>500 ms): 500/500 blink
- * valid, throttle 0:        solid on (armed-idle state;
- *                           motor outputs do not exist
- *                           in v0.1, nothing can spin)
- * valid, throttle > 0:      100/100 fast blink
- * fault:                    100/100 forever (same rate;
- *                           distinguished by no response
- *                           to signal change / reset)
- * settings page blank:      three blinks at startup
- *                           before entering the loop     */
+/* ---- LED state reporting (blink-count encoded) -------- */
+/* Startup: 1.5 s solid, 0.5 s dark, once -- app-entered
+ * marker, distinct from every bootloader pattern. If it
+ * never appears, the app was never entered.
+ * Then, per 2 s group (100 ms blinks, 200 ms apart):
+ *   1 blink : no signal edges at all on PA15
+ *   3 blinks: edges seen but no CRC-valid frame
+ *             (wrong rate / inverted line / not DShot)
+ *   solid   : valid DShot, throttle 0
+ *   100/100 : valid DShot, throttle > 0
+ *   100/100 and unchanged with signal removed: fault
+ * Settings page blank: three 150 ms blinks after the
+ * startup marker, before the state pattern. */
+static bool blink_group(uint32_t ms, uint32_t count)
+{
+    uint32_t t = ms % 2000UL;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t start = i * 300UL;
+        if (t >= start && t < start + 100UL) return true;
+    }
+    return false;
+}
 static void led_update(void)
 {
-    bool fresh = have_frame &&
+    bool fresh_frame = have_frame &&
         elapsed_us(last_frame_cycles) < 500000UL;
+    bool fresh_edge = have_edge &&
+        elapsed_us(last_edge_cycles) < 500000UL;
     uint32_t ms = elapsed_us(0UL) / 1000UL;
-    if (!fresh) {
-        led_set((ms / 500UL) % 2UL == 0UL);
-    } else if (last_throttle == 0U) {
-        /* telemetry-request bit decoded but TX not yet
-         * implemented: brief off-blip marks the request */
+    if (fresh_frame && last_throttle > 0U) {
+        led_set((ms / 100UL) % 2UL == 0UL);
+    } else if (fresh_frame) {
         led_set(!(last_telemetry_req &&
                   (ms / 100UL) % 10UL == 9UL));
+    } else if (fresh_edge) {
+        led_set(blink_group(ms, 3UL));
     } else {
-        led_set((ms / 100UL) % 2UL == 0UL);
+        led_set(blink_group(ms, 1UL));
     }
 }
 
@@ -268,6 +319,12 @@ int main(void)
     GPIO_MODER &= ~(3UL << (SIG_PIN * 2UL));
     GPIO_PUPDR = (GPIO_PUPDR & ~(3UL << (SIG_PIN * 2UL)))
                | (2UL << (SIG_PIN * 2UL));
+
+    /* App-entered marker: 1.5 s solid / 0.5 s dark.
+     * Absent = still in bootloader (its waiting blink is
+     * 100 ms per second, bright shorter than dark). */
+    led_set(true);  delay_us(1500000UL);
+    led_set(false); delay_us(500000UL);
 
     if (!settings_present()) {
         for (int i = 0; i < 3; i++) {
