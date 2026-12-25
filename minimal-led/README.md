@@ -44,5 +44,7 @@ make            # 需要 arm-none-eabi-gcc，產出 minimal-led.bin
   編譯通過，lld link 通過：.isr_vector 在 0x08000000，
   SP = 0x20010000、reset = 0x08000019（Thumb），.text 104 bytes。
   未用 arm-none-eabi-gcc build，未上板。
-- LED 極性、PA9 板上負載、configurator signature 仍未確認，
-  本映像只解第一項。
+- 2026-12-26 上板：KKo 回報 user LED 閃爍約 1 Hz，
+  tick 與 48 MHz 假設成立。200/800 ms 亮暗比例未回報，
+  LED 極性仍未確認（bootloader 圖案反相也分得出來）。
+- PA15 板上負載、configurator signature 仍未確認。

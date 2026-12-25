@@ -20,6 +20,11 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
 - 2026-12-25：IO 評估完成，尚未寫 bootloader 程式碼、未上板。
 - 2026-12-25：最小 LED 映像已備好（[minimal-led/](minimal-led/)，
   PA5 高 200 ms／低 800 ms 判極性與 tick；reset SYSCLK =
-  HSIDIV3 48 MHz 更正見 IO 評估 §2.3），未上板。
-- 下一步：燒最小 LED 映像驗證板子 → bitbang 單線 19200 →
-  configurator 搜尋（先用上游原生 64K 等效佈局）→ 刷 fw。
+  HSIDIV3 48 MHz 更正見 IO 評估 §2.3）。
+- 2026-12-26：最小 LED 上板驗證，user LED 約 1 Hz
+  （tick / 48 MHz 成立；亮暗比例未回報，極性仍假設
+  active-high）。Bootloader 初版 v0.1 已備好
+  （[bootloader/](bootloader/)，PA15 bitbang 單線、
+  64K 佈局、search-only signature 0x15），未上板。
+- 下一步：燒 bootloader、訊號線接 PA15，configurator
+  搜尋/read 驗證（先不要刷 fw）→ signature 定案 → 刷 fw。
