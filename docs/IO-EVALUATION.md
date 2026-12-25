@@ -63,9 +63,10 @@ LED 極性未確認：最小映像用「亮 200 ms / 滅 800 ms」不對稱圖�
   bootloader bitbang 19200 對 ±1% 容忍度夠（MCXA174 auto-baud
   clamp 49–55 µs/bit 已涵蓋），但 timer tick 基準必須實測，
   不能假設（MCXA174 FRO_LF_DIV 假設錯誤浪費半天）。
-- reset 後預設 HSI 144 MHz（DS14927 §3.8 查證），最小映像不用
-  先碰 PLL/HSE 就能驗 tick；HSI ±1% 在 auto-baud clamp
-  49–55 µs/bit 覆蓋範圍內。
+- 更正（2026-12-25 下午，RM0522 §9.4）：reset 後 SYSCLK =
+  HSIDIV3 = 144/3 = 48 MHz，不是 144 MHz（那是 HSI 振盪器頻率）。
+  最小映像以 48 MHz 算 SysTick、不用先碰 PLL/HSE 就能驗 tick；
+  HSI ±1% 在 auto-baud clamp 49–55 µs/bit 覆蓋範圍內。
 - 建議：SysTick 或 basic timer 做 1 µs tick，上板先用 LED
   不對稱閃爍（200/800 ms）驗證 tick 與極性，再進協定。
 
@@ -117,7 +118,7 @@ LED 極性未確認：最小映像用「亮 200 ms / 滅 800 ms」不對稱圖�
 
 2026-12-25 查證後已移除：PA9 AF（AF1 TIM1_CH2 / AF7 USART1_TX）、
 USART1 HDSEL 存在、Flash 幾何（8 KB page、128-bit program）、
-64K 佈局 page 邊界對齊、reset 預設 HSI 144 MHz。仍未確認：
+64K 佈局 page 邊界對齊、reset SYSCLK = HSIDIV3 48 MHz（更正見 §2.3）。仍未確認：
 
 - PA5 LED 極性（Nucleo 慣例高亮，C562RE 板未查到官方明文；
   最小映像 200/800 ms 圖案判讀）

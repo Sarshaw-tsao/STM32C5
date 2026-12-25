@@ -18,5 +18,8 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
 ## 狀態
 
 - 2026-12-25：IO 評估完成，尚未寫 bootloader 程式碼、未上板。
-- 下一步：最小 LED 映像驗證板子 → bitbang 單線 19200 →
+- 2026-12-25：最小 LED 映像已備好（[minimal-led/](minimal-led/)，
+  PA5 高 200 ms／低 800 ms 判極性與 tick；reset SYSCLK =
+  HSIDIV3 48 MHz 更正見 IO 評估 §2.3），未上板。
+- 下一步：燒最小 LED 映像驗證板子 → bitbang 單線 19200 →
   configurator 搜尋（先用上游原生 64K 等效佈局）→ 刷 fw。
