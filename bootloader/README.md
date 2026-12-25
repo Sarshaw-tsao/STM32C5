@@ -1,9 +1,12 @@
-# STM32C5 AM32 Bootloader 初版 v0.1（PA15 bitbang 單線）
+# STM32C5 AM32 Bootloader v0.2 read/write 驗證版（PA15 bitbang 單線）
 
-2026-12-26。最小 LED 映像已上板驗證：user LED 閃爍約 1 Hz
-（tick 與 reset SYSCLK = HSIDIV3 48 MHz 成立；200/800 ms
-亮暗比例未回報，LED 極性仍以 active-high 假設，圖案反相
-也分得出來）。
+2026-12-26。最小 LED 映像已上板驗證（約 1 Hz，tick /
+HSIDIV3 48 MHz 成立），v0.1 上板後 configurator
+**search 已通**（KKo 回報可以 search 得到，BootInit +
+deviceInfo 路徑成立）。v0.2 進入 read/write 驗證：
+等待燈改單閃作版本標記，read/write 成功各有專屬
+非阻塞燈號，寫入加 initialized 門檻與尾端 unit 合併
+（partial write 不覆蓋鄰近 byte），READ 加佈局邊界檢查。
 
 ## 這版做什麼
 
@@ -28,20 +31,22 @@
 ## SEARCH-ONLY 警告
 
 deviceInfo 的 FLASH_SIZE_CODE 0x15 是借用已知 NXP 64K
-variant（signature 0x1506、佈局相同）讓 configurator
-搜尋/read 先通。**這不是最終 C5 signature**，上游
-configurator 尚無 C5 支援。搜尋通了不代表可以刷
-app/settings；signature 定案前只做搜尋與 read 驗證。
+variant（signature 0x1506、佈局相同），search 已實測通。
+**這不是最終 C5 signature**，上游 configurator 尚無
+C5 支援。v0.2 順序：先 read 驗證，read 通後才在
+可犧牲板上試刷 fw；signature 定案前不要刷飛行板。
 
 ## 燈號判讀（單一意義）
 
 | 看到 | 意義 |
 |---|---|
-| 每秒雙閃（100/100/100 ms） | 等待中，v0.1 版本標記 |
+| 每秒單閃 100 ms | 等待中，v0.2 版本標記（v0.1 是雙閃） |
 | 500 ms 亮 / 500 ms 滅 | session 已建立（deviceInfo 已送） |
+| 100/100 ms 快閃 1 秒後回 session | READ 成功 |
+| 恆亮 500 ms 後回 session | PROG 寫入成功（ACK 已送） |
+| 恆亮不滅 | 正在寫 flash（erase/program 中） |
 | 三閃後回原圖案 | BAD 指令或 CRC 錯 |
-| 恆亮 | 正在寫 flash |
-| 100/100 ms 快閃不停 | fault（HardFault 等） |
+| 100/100 ms 快閃不停（>1 秒） | fault（HardFault 等） |
 
 ## 建置與燒錄
 
@@ -50,19 +55,23 @@ make            # 需要 arm-none-eabi-gcc，產出 bootloader.bin
 ```
 
 燒到 0x08000000（ST-LINK / CubeProgrammer）。訊號線接
-PA15（morpho CN7-17），與 FC 共地。v0.1 不自動跳 app：
+PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
 上電後停在 bootloader 等 BootInit，CMD_RUN 才跳
 （app 向量不合法回 BAD）。
 
 ## 判讀步驟（KKo）
 
-1. 上電看雙閃 = 映像有跑、版本正確。
-2. 接 FC、configurator connect/read：LED 轉 500/500
-   且搜尋到 device = BootInit + deviceInfo 通。
-3. read settings/file name 成功 = SET_ADDRESS/READ 通。
-4. 三閃 = 指令或 CRC 被拒；快閃不停 = fault，
-   回報在哪一步出現。
-5. 先不要刷 fw（search-only signature，見上）。
+1. 上電看每秒單閃 = v0.2 映像有跑（雙閃是舊 v0.1）。
+2. 接 FC、configurator connect：LED 轉 500/500，
+   search 到 device（v0.1 已驗證）。
+3. 按 Read：快閃 1 秒 = READ 成功，configurator
+   顯示 settings/file name = SET_ADDRESS/READ 全通。
+4. Read 通後才試刷 fw（可犧牲板）：進度跑、每頁
+   恆亮 500 ms = 寫入成功；8 KB page 邊界短暫
+   retry 正常（40 ms ACK 窗口，冪等寫入吸收）。
+5. 三閃 = 指令或 CRC 被拒；恆亮不滅 = 卡在
+   erase/program；快閃 >1 秒不停 = fault。
+   回報卡在第幾步、刷到第幾 %。
 
 ## 驗證狀態
 
@@ -70,8 +79,9 @@ PA15（morpho CN7-17），與 FC 共地。v0.1 不自動跳 app：
   -Wall -Wextra -Werror）編譯通過，ld.lld link 通過：
   .isr_vector 0x08000000、SP 0x20010000、reset
   0x080000E1、devinfo bytes `34 37 31 0F 15 06 06 03 30`
-  （PIN_CODE 0x0F = PA15）、.text 約 3.6 KB。
-  未用 arm-none-eabi-gcc build，未上板。
+  （PIN_CODE 0x0F = PA15）。v0.1 已上板 search 通；
+  v0.2 本機 clang -Werror + lld link 通過，
+  未用 arm-none-eabi-gcc build，read/write 未上板。
 - 未確認：GPIO OTYPER/OSPEEDR/PUPDR/IDR offset
   （標準 STM32 佈局，RM0522 只核對過 MODER/BSRR）、
   PA15 板上負載、LED 極性、8 KB page erase 耗時、

@@ -26,5 +26,8 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   active-high）。Bootloader 初版 v0.1 已備好
   （[bootloader/](bootloader/)，PA15 bitbang 單線、
   64K 佈局、search-only signature 0x15），未上板。
-- 下一步：燒 bootloader、訊號線接 PA15，configurator
-  搜尋/read 驗證（先不要刷 fw）→ signature 定案 → 刷 fw。
+- 2026-12-26：v0.1 上板 configurator search 已通。
+  Bootloader v0.2 read/write 驗證版已備好（單閃版本
+  標記、read/write 成功燈號、寫入安全門檻）。
+- 下一步：燒 v0.2 → Read 驗證（快閃 1 秒）→
+  可犧牲板試刷 fw → signature 定案。

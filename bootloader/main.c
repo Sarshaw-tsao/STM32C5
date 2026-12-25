@@ -1,4 +1,5 @@
-/* AM32 bootloader, STM32C5 first version (register-direct, no HAL).
+/* AM32 bootloader, STM32C5 v0.2 read/write verification
+ * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
  * (UFQFPN24) product later -- same image by design:
@@ -43,13 +44,15 @@
  *
  * SEARCH-ONLY signature: FLASH_SIZE_CODE 0x15 is borrowed
  * from the known NXP 64K variant (configurator signature
- * 0x1506, same layout) so discovery/read can be tested.
+ * 0x1506, same layout). Discovery verified on bench
+ * 2026-12-26 (KKo: configurator search found the device).
  * It is NOT the final STM32C5 signature; configurator
- * support for C5 does not exist upstream yet. Do not
- * treat a successful search as approval to flash app or
- * settings until the signature is decided.
+ * support for C5 does not exist upstream yet. v0.2 is for
+ * read verification first, then a sacrificial-board write
+ * test only; do not flash a flight board until the
+ * signature is decided.
  *
- * v0.1 deviations, deliberate for bench discrimination:
+ * Deviations, deliberate for bench discrimination:
  *   - No auto-jump to app. Stays in bootloader until
  *     CMD_RUN (jumps only if app vector looks valid).
  *   - ERASE_FLASH is a no-op ACK; erase happens when a
@@ -168,28 +171,51 @@ static void delay_us(uint32_t us)
 /* Polarity assumed active-high (Nucleo convention; the
  * 2026-12-26 bench report confirmed ~1 Hz but not duty).
  * Patterns stay distinguishable if inverted.
- *   waiting (no session): double blink per second
- *                         (also the v0.1 version marker)
+ *   waiting (no session): single 100 ms blink per second
+ *                         (v0.2 version marker; v0.1 double)
  *   session active:       500 ms on / 500 ms off
+ *   read OK:              100/100 ms for 1 s, then session
+ *   write OK:             solid on 500 ms, then session
  *   bad command/CRC:      triple blink, then back
  *   flash write:          solid on during PROG
- *   fault:                fast 100/100 ms forever        */
+ *   fault:                fast 100/100 ms forever
+ * Read/write OK patterns are non-blocking (checked in
+ * led_update during RX idle) so they never eat a burst. */
 static bool led_session;
 static uint32_t led_epoch_cycles;
+static uint32_t led_event_start_cycles;
+static uint32_t led_event_ms;      /* 0 = no event */
+static bool led_event_solid;       /* write OK vs read OK */
 static void led_set(bool on)
 {
     GPIO_BSRR = on ? (1UL << LED_PIN) : (1UL << (LED_PIN + 16UL));
 }
 static void led_update(void)
 {
+    if (led_event_ms != 0UL) {
+        uint32_t e = elapsed_us(led_event_start_cycles) / 1000UL;
+        if (e < led_event_ms) {
+            led_set(led_event_solid || (e / 100UL) % 2UL == 0UL);
+            return;
+        }
+        led_event_ms = 0UL;
+        led_epoch_cycles = now_cycles();
+    }
     uint32_t t = elapsed_us(led_epoch_cycles) / 1000UL % 1000UL;
     bool on;
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = (t < 100UL) || (t >= 200UL && t < 300UL);
+        on = t < 100UL;
     }
     led_set(on);
+}
+static void led_event(bool solid, uint32_t ms)
+{
+    led_event_solid = solid;
+    led_event_ms = ms;
+    led_event_start_cycles = now_cycles();
+    led_set(true);
 }
 static void led_bad_blink(void)
 {
@@ -408,14 +434,18 @@ static bool save_flash(const uint8_t *data, uint32_t len,
         uint8_t buf[16];
         uint32_t chunk = len - done;
         if (chunk > 16UL) chunk = 16UL;
-        memset(buf, 0xFF, sizeof(buf));
+        /* Tail unit: merge existing bytes past len instead
+         * of padding 0xFF over them (partial settings /
+         * file-name writes must not clobber neighbours). */
+        memcpy(buf, target + done, sizeof(buf));
         memcpy(buf, data + done, chunk);
         /* skip programming an all-FF unit over erased flash */
         bool all_ff = true;
         for (int i = 0; i < 16; i++) {
             if (buf[i] != 0xFFU) { all_ff = false; break; }
         }
-        if (!all_ff) {
+        if (!all_ff &&
+            bl_memcmp(target + done, buf, sizeof(buf)) != 0) {
             ok = flash_program_128(FLASH_BASE + offset + done, buf);
         }
         done += chunk;
@@ -529,13 +559,14 @@ static void decode(void)
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
             send_bad_crc(); return;
         }
-        if (cur_is_devinfo ||
+        if (!initialized || cur_is_devinfo ||
             !writable(cur_address - FLASH_BASE, payload_size)) {
             send_bad(); return;
         }
         if (save_flash(payload_buf, payload_size,
                        cur_address - FLASH_BASE)) {
             send_ack();
+            led_event(true, 500UL);   /* write OK */
         } else {
             send_bad();
         }
@@ -569,6 +600,7 @@ static void decode(void)
             send_bad_crc(); return;
         }
         payload_size = (rx_buf[2] == 1U) ? 256UL : rx_buf[3];
+        if (payload_size == 0UL) { send_bad(); return; }
         incoming_payload = true;
         return; /* no ACK, upstream invariant */
     case CMD_KEEP_ALIVE:
@@ -581,7 +613,7 @@ static void decode(void)
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
             send_bad_crc(); return;
         }
-        if (cur_is_devinfo ||
+        if (!initialized || cur_is_devinfo ||
             !writable(cur_address - FLASH_BASE, 1UL)) {
             send_bad(); return;
         }
@@ -593,6 +625,11 @@ static void decode(void)
         }
         if (cur_address == 0UL) { send_bad(); return; }
         uint32_t out_len = rx_buf[1] ? rx_buf[1] : 256UL;
+        if (!cur_is_devinfo &&
+            (cur_address < FLASH_BASE ||
+             cur_address + out_len > FLASH_BASE + LAYOUT_END)) {
+            send_bad(); return;
+        }
         static uint8_t out[259];
         memcpy(out, (const void *)(uintptr_t)cur_address, out_len);
         uint16_t crc = crc16(out, out_len);
@@ -600,6 +637,7 @@ static void decode(void)
         out[out_len + 1] = (uint8_t)(crc >> 8);
         out[out_len + 2] = 0x30U;
         tx_string(out, out_len + 3UL);
+        led_event(false, 1000UL);     /* read OK */
         continue_address = cur_address + out_len;
         cur_address = 0UL;
         cur_is_devinfo = false;

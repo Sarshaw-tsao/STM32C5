@@ -1,4 +1,4 @@
-# STM32C5 AM32 bootloader v0.1. Needs arm-none-eabi-gcc on PATH.
+# STM32C5 AM32 bootloader v0.2. Needs arm-none-eabi-gcc on PATH.
 # Build: make        -> bootloader.bin (flash at 0x08000000)
 #        make hex    -> bootloader.hex
 CC      = arm-none-eabi-gcc
