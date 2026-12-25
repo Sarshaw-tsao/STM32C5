@@ -3,7 +3,10 @@
 把 2026-12-23/24 FRDM-MCXA174 AM32 bootloader 研究（通了版 commit
 `85d503d5`，P1_6、64K 佈局、configurator read + 刷 fw 全通）移植到
 STM32C562RE Nucleo 板。第一步 IO 評估見
-[docs/IO-EVALUATION.md](docs/IO-EVALUATION.md)。
+[docs/IO-EVALUATION.md](docs/IO-EVALUATION.md)；EVB 與產品晶片
+STM32C532EB（UFQFPN24）的共用腳位評估見
+[docs/COMMON-PINS-C562RE-C532EB.md](docs/COMMON-PINS-C562RE-C532EB.md)
+（PA9 在 C532EB 未 bond，訊號腳改 PA15）。
 
 ## 結論
 
