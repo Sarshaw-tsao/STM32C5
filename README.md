@@ -28,6 +28,13 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   64K 佈局、search-only signature 0x15），未上板。
 - 2026-12-26：v0.1 上板 configurator search 已通。
   Bootloader v0.2 read/write 驗證版已備好（單閃版本
-  標記、read/write 成功燈號、寫入安全門檻）。
-- 下一步：燒 v0.2 → Read 驗證（快閃 1 秒）→
-  可犧牲板試刷 fw → signature 定案。
+  標記、read/write 成功燈號、寫入安全門檻），
+  上板 read/write 功能正常（KKo 回報）。
+- 2026-12-26：App firmware 初版 v0.1 已備好
+  （[app/](app/)，PA15 DShot 解碼 + LED 狀態、
+  copy-over 免 patch、app 0x08004000）。
+  Gate/comparator 腳位未定，不配置馬達輸出、
+  勿接馬達動力；未上板。
+- 下一步：app 上板判 LED/DShot → TIM2_CH1 capture
+  + 雙向 telemetry → settings 結構 →
+  gate/comparator 定案後進功率級；signature 定案。

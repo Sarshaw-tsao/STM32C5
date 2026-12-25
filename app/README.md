@@ -1,0 +1,70 @@
+# STM32C5 AM32 App Firmware v0.1（bench bring-up）
+
+2026-12-26。Bootloader v0.2（`5dd0f3e1`）search/read/write
+已上板驗證功能正常後的第一版 app。Copy-over 方式：
+整個 `app/` 資料夾複製走就能建置，不用 patch、不用
+上游 AM32 樹。
+
+## 這版做什麼（與不做什麼）
+
+- 訊號腳 **PA15**、LED **PA5**、PA4 強制 analog
+  （C532EB multibond），HSI 48 MHz，與 bootloader
+  同一組共用腳位，EVB 與 C532EB 同一映像。
+- 64K 佈局：app 燒在 **0x08004000**（約 40 KB 上限），
+  EEPROM/settings 在 0x0800E000 不動。版本字串
+  `AM32_STM32C5_APP_V0.1` 固定在 app+0x400。
+- PA15 GPIO polling 解 DShot 幀（CRC 驗證、油門值、
+  telemetry request bit）。DShot150/300 可靠；
+  DShot600 是 polling 極限，可能掉幀，下一階段改
+  TIM2_CH1 capture（PA15 AF1）。
+- settings page 只做存在檢查，不寫入。
+- **不做**：gate driver、comparator、換相、馬達轉動、
+  雙向 DShot telemetry TX、settings 寫入。
+  Gate/comparator 腳位未定，本映像**不配置任何馬達
+  輸出**，物理上轉不了馬達。**不要接馬達動力**，
+  等腳位定案逐腳驗證後才進功率級。
+
+## 燈號判讀（單一意義）
+
+| 看到 | 意義 |
+|---|---|
+| 開機三閃後進主圖案 | settings page 是空的（0xFF） |
+| 500 ms 亮 / 500 ms 滅 | 無有效 DShot（>500 ms 沒收到好幀） |
+| 恆亮 | 收到 DShot、油門 0（telemetry request 時每秒短滅一下） |
+| 100/100 ms 快閃 | 收到 DShot、油門 > 0（馬達不會轉，輸出未配置） |
+| 100/100 ms 快閃且拔訊號不變 | fault |
+
+注意 app 的 DShot 是 idle-low（PA15 pull-down）；
+bootloader passthrough 是 idle-high，兩階段電氣
+定義不同，屬正常。
+
+## 建置與燒錄
+
+```sh
+make            # 需要 arm-none-eabi-gcc，產出 app.bin
+```
+
+燒錄二選一：
+1. Configurator passthrough 刷 app.bin（走已驗證的
+   bootloader write 路徑）。
+2. ST-LINK / CubeProgrammer 直接燒 0x08004000。
+
+燒完 reset：bootloader v0.2 不自動跳 app，需
+configurator CMD_RUN 或直接以 app 向量啟動驗證；
+判讀看 LED 是否進入上表圖案、FC 送 DShot 後
+圖案是否隨油門變化。
+
+## 驗證狀態
+
+- 本機 clang（arm-none-eabi / cortex-m33，
+  -Wall -Wextra -Werror）+ ld.lld link 通過：
+  app.bin 約 1.0 KB、SP 0x20010000、
+  reset 0x080040C7、版本字串在 +0x400。
+  未用 arm-none-eabi-gcc build、**未上板**。
+- 未確認：DShot600 polling 掉幀率、PA15 板上負載、
+  LED 極性（沿用 active-high 假設）、settings
+  結構（AM32 settings 欄位對齊是下一階段）、
+  gate/comparator 腳位（未定，勿接馬達）。
+- 下一階段順序建議：上板判 LED/DShot → TIM2_CH1
+  capture + 雙向 telemetry → settings 結構與寫入 →
+  gate/comparator 腳位定案後才進功率級。
