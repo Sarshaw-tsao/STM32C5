@@ -1,7 +1,8 @@
 # STM32C562RE Nucleo — AM32 Bootloader IO 評估
 
 日期：2026-12-25。狀態：文件評估，未上板、未編譯。
-未確認事項逐項標註，AF 編號除註明查證者外一律待 datasheet DS14927 核對。
+2026-12-25 查證併入：PA9 AF、USART1 HDSEL、Flash 幾何與
+64K 佈局 page 邊界已查證（§2.1、§2.4）；未確認事項逐項標註（§4）。
 
 ## 1. 晶片與板子
 
@@ -33,15 +34,16 @@ timer input capture + 同腳 TX 能力（MCXA174 的教訓：P1_6 無 SDI，
 
 | 候選 | 功能 | 板上衝突 | 判定 |
 |---|---|---|---|
-| **PA9** | USART1_TX（AN6274 系統 bootloader 表確認 PA9/PA10） | morpho 引出，無板上功能占用（待 schematic 核對） | **首選**：USART1 half-duplex 單線，RX/TX 同腳 |
+| **PA9** | AF7 = USART1_TX、AF1 = TIM1_CH2 capture、AF4 = TIM15_CH1N、AF8 = TIM5_ETR（DS14927 Table 14 查證） | morpho 引出，板上負載待 schematic 核對（§4） | **首選**：USART1 half-duplex 單線，RX/TX 同腳，且同腳有 timer capture，雙向 DShot 不必先天放棄 |
 | PA2/PA3 | USART2_TX/RX，AF7（查證） | STLINK VCOM 占用 | 不用，保留 debug console |
 | PA0/PA1 | UART4_TX/RX（AN6274 表確認） | Arduino A0/A1 類比腳 | 備選 |
 | PB10/PB1 | USART3_TX/RX（Betaflight ACROBOC562 target，二手來源待核對） | morpho 引出 | 備選 |
 
-注意：PA9 的 timer capture AF、USART1 HDSEL 在 C5 的確切行為
-**未確認**，寫程式前查 DS14927 AF 表與 RM 的 USART 章節。
-若 HDSEL 不順，退回 MCXA174 已驗證的純 GPIO bitbang
-（任意腳，PA9 照用）。
+USART1 HDSEL 已查證存在（RM0522 §43.5.16）：CR3.HDSEL 選
+single-wire half-duplex，TX 腳同時收發；LINEN/CLKEN/SCEN/IREN
+必須清零。USART1 在 C55x/C56x 是 Full 實作。若 HDSEL 不順，
+退回 MCXA174 已驗證的純 GPIO bitbang（任意腳，PA9 照用）；
+HDSEL 與 TIM1_CH2 capture 留給 app 雙向 DShot 階段。
 
 ### 2.2 LED 與按鍵
 
@@ -52,6 +54,8 @@ timer input capture + 同腳 TX 能力（MCXA174 的教訓：P1_6 無 SDI，
 
 只有一顆 LED，MCXA174 的 RGB 三色編碼要改成閃爍次數/節奏編碼，
 且每種圖案單一意義、版本標記圖案與狀態圖案互斥（12-24 教訓）。
+LED 極性未確認：最小映像用「亮 200 ms / 滅 800 ms」不對稱圖案，
+一眼分得出極性反沒反，同時驗 tick。
 
 ### 2.3 時鐘與 timer tick
 
@@ -59,13 +63,18 @@ timer input capture + 同腳 TX 能力（MCXA174 的教訓：P1_6 無 SDI，
   bootloader bitbang 19200 對 ±1% 容忍度夠（MCXA174 auto-baud
   clamp 49–55 µs/bit 已涵蓋），但 timer tick 基準必須實測，
   不能假設（MCXA174 FRO_LF_DIV 假設錯誤浪費半天）。
-- 建議：SysTick 或 basic timer 做 1 µs tick，上板先用 LED 1 Hz
-  閃爍驗證 tick，再進協定。
+- reset 後預設 HSI 144 MHz（DS14927 §3.8 查證），最小映像不用
+  先碰 PLL/HSE 就能驗 tick；HSI ±1% 在 auto-baud clamp
+  49–55 µs/bit 覆蓋範圍內。
+- 建議：SysTick 或 basic timer 做 1 µs tick，上板先用 LED
+  不對稱閃爍（200/800 ms）驗證 tick 與極性，再進協定。
 
 ### 2.4 Flash 佈局
 
-- Flash base 0x08000000，512 KB dual-bank；sector 大小與
-  program 單位（16 B quad-word 為二手來源）**待 RM 核對**。
+- Flash 幾何已查證（DS14927 §3.4.1、RM0522 §6.2）：512 KB、
+  2 bank RWW、每 bank 32 × 8 KB page；user data flash 64 KB =
+  2 bank × 16 × 2 KB sector；user area 以 128-bit（16 B
+  quad-word）programming、8 KB page erase。
 - EDATA 64 KB EEPROM 模擬區是現成的 settings 區候選，
   但 AM32 configurator 的 EEPROM 位址是佈局相對值，
   要配合 signature 一起設計，不能直接套。
@@ -73,10 +82,17 @@ timer input capture + 同腳 TX 能力（MCXA174 的教訓：P1_6 無 SDI，
   app 0x4000 offset、EEPROM 0xE000 offset），configurator
   搜尋通了再擴大。MCXA174 外推 256K FLASH_SIZE_CODE 0x17
   不被認得、縮回 64K 才通，同一錯誤不犯第二次。
-- C5 signature / FLASH_SIZE_CODE 在 am32-configurator
-  `src/mcu.ts` 是否存在**未確認**；不存在的話需要新 signature，
-  且 configurator 端也要配合，搜尋階段先借用已知 STM32
-  variant 碼做 search-only 測試（禁止刷 fw，12-23 教訓）。
+- 64K 佈局對齊已查證：bootloader 0x0000–0x3FFF = page 0–1、
+  app 0x4000 = page 2 起、EEPROM 0xE000 = page 7 起，三個邊界
+  都是 8 KB page 邊界，不會跨 page 誤擦。注意 settings 若用
+  主 flash 0xE000，每次更新要擦整 8 KB page，且 128-bit 單位
+  不能局部重寫同一 quad-word；EDATA 是現成替代，但 EDATA_EN
+  option byte 未確認前不碰（§3.9）。
+- C5 signature / FLASH_SIZE_CODE：am32-configurator 上游支援
+  清單（F051/G071/GD32E230/AT32F415/F421/MCXA133）沒有 C5，
+  signature 幾乎確定要新增，configurator 端也要配合；搜尋
+  階段先借用已知 STM32 variant 碼做 search-only 測試
+  （禁止刷 fw，12-23 教訓）。
 
 ## 3. 從 MCXA174 帶過來的已驗證修正（直接套用，不重踩）
 
@@ -99,12 +115,22 @@ timer input capture + 同腳 TX 能力（MCXA174 的教訓：P1_6 無 SDI，
 
 ## 4. 未確認清單
 
-- PA9 timer capture AF、USART1 HDSEL 行為、LED 極性
-- Flash sector 大小、program 單位、dual-bank 切換方式
-- am32-configurator 對 C5 signature 的支援
+2026-12-25 查證後已移除：PA9 AF（AF1 TIM1_CH2 / AF7 USART1_TX）、
+USART1 HDSEL 存在、Flash 幾何（8 KB page、128-bit program）、
+64K 佈局 page 邊界對齊、reset 預設 HSI 144 MHz。仍未確認：
+
+- PA5 LED 極性（Nucleo 慣例高亮，C562RE 板未查到官方明文；
+  最小映像 200/800 ms 圖案判讀）
+- Nucleo schematic 上 PA9 是否有其他板上負載（上板前量一次
+  對地/對 3.3 V 阻抗）
+- am32-configurator 對 C5 signature 的支援（上游清單無 C5，
+  幾乎確定要新增）
+- 8 KB page erase 實際耗時（未查到 datasheet 明文；若超過 FC
+  約 40 ms ACK 窗口，靠冪等寫入 + retry 落地，第一次刷 fw
+  時盯這一點）
+- dual-bank 切換方式
 - HAL2 vs 暫存器直寫的取捨（bootloader 建議暫存器直寫，
   體積小、無 HAL 版本漂移；app 再評估）
-- Nucleo schematic 上 PA9 是否有其他板上負載
 
 ## 5. 來源
 
@@ -113,3 +139,5 @@ timer input capture + 同腳 TX 能力（MCXA174 的教訓：P1_6 無 SDI，
 - Zephyr NUCLEO-C562RE：https://docs.zephyrproject.org/latest/boards/st/nucleo_c562re/doc/index.html
 - AN6274 STM32C5 硬體開發：https://embedded.fel.cvut.cz/sites/default/files/procesory/STM32/AN6274_Started_STM32C5_Hardware_Development.pdf
 - ST Community NUCLEO-C562RE 教學（PA5 LED / PC13 按鍵 / PA2-PA3 VCOM）
+- DS14927 Table 14 AF 表：https://www.st.com/content/st_com/en/technical-documents/stm32c562ce_asset/chunk-009-topic-stm32c5xx-db-ds-alternate-functions.html
+- RM0522 §43.5.16 USART HDSEL（內容鏡像，正式版以 ST 官網 RM0522 為準）：https://docs.dirba.io/rm0522-stm32c5/43-universal-synchronous-asynchronous-receiver-transmitter-usar/
