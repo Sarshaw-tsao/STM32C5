@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.8 bench bring-up
+/* AM32 app firmware, STM32C5 v0.9 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -129,7 +129,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.8";
+static const char app_version[] = "AM32_STM32C5_APP_V0.9";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -187,6 +187,7 @@ static volatile uint32_t dbg_throttle_permille;
 static volatile uint32_t dbg_frame_count;
 static volatile uint32_t dbg_fail_count;
 static volatile uint32_t dbg_last_edges;
+static uint32_t blip_until_cycles;
 
 static uint16_t clamp_permille(int32_t v)
 {
@@ -201,38 +202,54 @@ static bool decode_success(uint32_t mode, uint16_t permille)
     dbg_throttle_permille = permille;
     dbg_frame_count++;
     last_frame_cycles = now_cycles();
+    if ((dbg_frame_count & 8191UL) == 0UL)
+        blip_until_cycles = last_frame_cycles
+                          + 50000UL * CYCLES_PER_US;
     have_frame = true;
     return true;
 }
 
-/* v0.8 (2026-12-26 bench: v0.7 LED rate changed when
- * FC first connected, then adjusting PWM had no
- * effect): v0.7 capture was BLOCKING -- phase A/B each
- * waited up to 25 ms and required a >=12 us idle-low
- * gap before every burst, and led_update ran only
- * once per capture return. Once the signal settled
- * (short idle gap at high PWM value / continuous
- * DShot), capture timed out or phase-locked and the
- * LED/value froze at the initial reading. v0.8 is a
- * non-blocking edge state machine polled from the
- * main loop: every edge is timestamped as it happens,
- * decode runs the moment a burst completes, partial
- * bursts are discarded on idle-low so the next frame
- * resyncs, and the LED updates every 1 ms regardless
- * of signal state. No idle-gap precondition, no
- * 25 ms waits, nothing can lock onto the first frame.
- *
- * Burst rules: a high pulse longer than 12 us cannot
- * be DShot (DShot150 bit-1 high is 5 us), so its
- * falling edge decodes PWM family immediately. Short
- * pulses accumulate; 32 edges = DShot frame. Idle-low
- * > 25 us with a partial burst discards it (resync). */
-static uint32_t cap_edges[32];
-static int      cap_n;
-static uint32_t cap_prev;       /* last sampled level */
-static uint32_t cap_low_since;  /* cycles, when low began */
-static bool     cap_low_timing;
-
+/* v0.9 (2026-12-26 bench: v0.8 still only caught the
+ * initial frame; Betaflight DShot300 confirmed by KKo):
+ * DShot300 bit = 3.33 us, bit-1 low gap only 0.83 us
+ * (40 cycles at 48 MHz). v0.8's poll loop paid a
+ * function call plus a CYCCNT read every iteration to
+ * check the 1 ms LED timer, so it could miss that low
+ * gap, merge two bits and shift cap_n parity; its
+ * resync then depended on a >25 us idle-low discard,
+ * which never fires if the inter-frame gap is shorter,
+ * phase-locking every later frame at the wrong offset
+ * -- exactly "initial frame only".
+ * v0.9 replaces the state machine with burst capture:
+ * (1) arm on idle-low >= 6 us (DShot300 longest
+ *     intra-frame low is bit-0, 2.08 us; 150: 4.17 us,
+ *     so 6 us only occurs between frames), with a
+ *     1 ms timeout so LED/no-signal state still runs;
+ *     if edges were seen but no 6 us gap ever came,
+ *     capture unarmed anyway -- (3) handles it.
+ * (2) tight capture loop: one IDR read + compare per
+ *     iteration, CYCCNT read only on an edge (and every
+ *     16 spins for the idle check), up to 64 edges,
+ *     burst ends on idle-low > 6 us. Nothing else runs
+ *     during the 53 us frame, so no 40-cycle gap is
+ *     missed to LED bookkeeping.
+ * (3) alignment search: try every start offset in the
+ *     captured burst, latest 32 edges first, CRC (normal
+ *     + bidirectional inverted) decides. A burst that
+ *     started mid-frame or merged a bit still yields
+ *     the aligned frame; resync no longer depends on
+ *     gap length at all.
+ * (4) frame-count LED diagnostic: every 8192nd valid
+ *     frame forces the LED off for 50 ms (blip). At a
+ *     ~8 kHz DShot frame rate that is ~1 blip/s; the
+ *     interval scales with frame rate. Blips continuing
+ *     = frames still decoding; blips stopped with the
+ *     pattern frozen = decode really has stalled.
+ *     dbg_frame_count/dbg_fail_count/dbg_burst_edges/
+ *     dbg_align_start are debugger-visible. */
+static uint32_t cap_edges[64];
+static volatile uint32_t dbg_burst_edges;
+static volatile uint32_t dbg_align_start;
 static void decode_pwm_pulse(uint32_t rise, uint32_t fall)
 {
     uint32_t us = (fall - rise) / CYCLES_PER_US;
@@ -252,24 +269,23 @@ static void decode_pwm_pulse(uint32_t rise, uint32_t fall)
         dbg_fail_count++;
 }
 
-static void decode_dshot_burst(void)
+/* Try to decode 32 edges starting at cap_edges[start]
+ * as one DShot frame. No division except on success. */
+static bool decode_dshot_at(int start)
 {
-    uint32_t high[16];
-    uint32_t rise[16];
-    dbg_last_edges = 32UL;
-    for (int i = 0; i < 16; i++) {
-        rise[i] = cap_edges[i * 2];
-        high[i] = cap_edges[i * 2 + 1] - cap_edges[i * 2];
-    }
-    uint32_t period = (rise[15] - rise[0]) / 15UL;
-    if (period < 60UL || period > 400UL) {
-        dbg_fail_count++;
-        return;
-    }
+    uint32_t total = cap_edges[start + 30] - cap_edges[start];
+    /* 15 bit periods: DShot600 total 1200 cycles,
+     * DShot150 total 4800; accept 900..6000. */
+    if (total < 900UL || total > 6000UL)
+        return false;
     uint16_t frame = 0;
     for (int i = 0; i < 16; i++) {
+        uint32_t high = cap_edges[start + i * 2 + 1]
+                      - cap_edges[start + i * 2];
         frame = (uint16_t)(frame << 1);
-        if (high[i] * 100UL > period * 56UL)
+        /* bit-1 high = 75% of period, bit-0 = 37.5%;
+         * threshold 56%: high*15*100 > total*56 */
+        if (high * 1500UL > total * 56UL)
             frame |= 1U;
     }
     uint16_t value = (uint16_t)(frame >> 4);
@@ -281,76 +297,98 @@ static void decode_dshot_burst(void)
     } else if (crc == (uint16_t)(~calc & 0xFU)) {
         last_bidir_crc = true;
     } else {
-        dbg_fail_count++;
-        return;
+        return false;
     }
     uint16_t throttle = (uint16_t)(value >> 1);
     last_telemetry_req = (value & 1U) != 0U;
     uint16_t permille = throttle <= 47U ? 0U :
         clamp_permille((int32_t)(throttle - 48U) * 1000 / 1999);
-    decode_success(1UL, permille);
+    dbg_align_start = (uint32_t)start;
+    dbg_last_edges = 32UL;
+    return decode_success(1UL, permille);
 }
 
-/* Poll once; call in a tight main loop. Cheap when no
- * edge: one IDR read + compare. */
-static void signal_poll(void)
+static void decode_burst(int n)
 {
-    const uint32_t mask = 1UL << SIG_PIN;
-    uint32_t cur = GPIO_IDR & mask;
-    if (cur == cap_prev) {
-        if (!cur && cap_n > 0 && cap_low_timing &&
-            now_cycles() - cap_low_since >
-                25UL * CYCLES_PER_US) {
-            /* Partial burst + idle-low: discard and
-             * resync to the next frame instead of
-             * phase-locking across frames. A lone
-             * short pulse here was Multishot-range;
-             * decode it rather than dropping it. */
-            if (cap_n == 2)
-                decode_pwm_pulse(cap_edges[0], cap_edges[1]);
-            else
-                dbg_fail_count++;
-            cap_n = 0;
-            cap_low_timing = false;
-        }
+    dbg_burst_edges = (uint32_t)n;
+    if (n == 2) {
+        decode_pwm_pulse(cap_edges[0], cap_edges[1]);
         return;
     }
-    uint32_t now = DWT_CYCCNT;
-    cap_prev = cur;
-    last_edge_cycles = now;
-    have_edge = true;
-    if (cur) {                      /* rising edge */
-        cap_low_timing = false;
-        if (cap_n == 0)
-            cap_edges[cap_n++] = now;
-        else if (cap_n < 32)
-            cap_edges[cap_n++] = now;
-        else {                      /* should not happen */
-            cap_n = 0;
-            cap_edges[cap_n++] = now;
-        }
-    } else {                        /* falling edge */
-        cap_low_since = now;
-        cap_low_timing = true;
-        if (cap_n == 1 &&
-            now - cap_edges[0] > 12UL * CYCLES_PER_US) {
-            /* Long pulse: PWM family, decode now so
-             * short idle gaps at high value cannot
-             * stall updates. */
-            decode_pwm_pulse(cap_edges[0], now);
-            cap_n = 0;
-            cap_low_timing = false;
-        } else if (cap_n > 0 && cap_n < 32) {
-            cap_edges[cap_n++] = now;
-            if (cap_n == 32) {
-                decode_dshot_burst();
-                cap_n = 0;
-                cap_low_timing = false;
-            }
-        } else {
-            cap_n = 0;
+    if (n >= 32) {
+        /* Latest complete frame first, then walk back
+         * one edge at a time; CRC picks the alignment. */
+        for (int start = n - 32; start >= 0; start--) {
+            if (decode_dshot_at(start))
+                return;
         }
     }
+    dbg_fail_count++;
+}
+
+/* Capture one burst. Returns edge count, 0 if no
+ * signal within 1 ms (caller updates LED). */
+static int capture_burst(void)
+{
+    const uint32_t mask = 1UL << SIG_PIN;
+    const uint32_t idle_cycles = 6UL * CYCLES_PER_US;
+    uint32_t t0 = DWT_CYCCNT;
+    uint32_t low_since = t0;
+    bool saw_edge = false;
+    uint32_t prev = GPIO_IDR & mask;
+    if (prev)
+        low_since = t0; /* high: idle timer not running */
+
+    /* Arm: wait for idle-low >= 6 us. */
+    for (;;) {
+        uint32_t cur = GPIO_IDR & mask;
+        uint32_t now = DWT_CYCCNT;
+        if (cur != prev) {
+            prev = cur;
+            saw_edge = true;
+            last_edge_cycles = now;
+            have_edge = true;
+            if (!cur)
+                low_since = now;
+        }
+        if (!cur && now - low_since >= idle_cycles)
+            break;                  /* armed */
+        if (now - t0 >= 1000UL * CYCLES_PER_US) {
+            if (!saw_edge)
+                return 0;           /* no signal */
+            break;                  /* unarmed capture */
+        }
+    }
+
+    /* Tight capture: IDR read + compare only; CYCCNT
+     * on edges and every 16 spins for idle/timeout. */
+    int n = 0;
+    uint32_t spin = 0;
+    uint32_t last_edge = DWT_CYCCNT;
+    uint32_t cap_t0 = last_edge;
+    prev = GPIO_IDR & mask;
+    for (;;) {
+        uint32_t cur = GPIO_IDR & mask;
+        if (cur != prev) {
+            prev = cur;
+            uint32_t now = DWT_CYCCNT;
+            last_edge = now;
+            last_edge_cycles = now;
+            have_edge = true;
+            if (n < 64)
+                cap_edges[n++] = now;
+            if (n >= 64)
+                break;
+        } else if ((++spin & 0xFUL) == 0UL) {
+            uint32_t now = DWT_CYCCNT;
+            if (!cur && n > 0 &&
+                now - last_edge > idle_cycles)
+                break;              /* burst complete */
+            if (now - cap_t0 > 3000UL * CYCLES_PER_US)
+                break;              /* stuck line guard */
+        }
+    }
+    return n;
 }
 
 /* ---- LED state reporting (blink-count encoded) -------- */
@@ -382,6 +420,10 @@ static void led_update(void)
     bool fresh_edge = have_edge &&
         elapsed_us(last_edge_cycles) < 500000UL;
     uint32_t ms = elapsed_us(0UL) / 1000UL;
+    if ((int32_t)(blip_until_cycles - now_cycles()) > 0) {
+        led_set(false);     /* frame-count blip, 50 ms */
+        return;
+    }
     if (fresh_frame && throttle_permille > 0U) {
         /* Blink rate proportional to value: half-period
          * 500 ms at permille ~0 down to 50 ms at 1000.
@@ -465,8 +507,10 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    for (int i = 0; i < 3; i++) {
-        led_set(true);  delay_us(400000UL);
+    /* v0.9 marker: 200 ms on/off x4 (v0.7/v0.8 was
+     * 400/200 x3) so the flashed image is provable. */
+    for (int i = 0; i < 4; i++) {
+        led_set(true);  delay_us(200000UL);
         led_set(false); delay_us(200000UL);
     }
 
@@ -477,15 +521,15 @@ int main(void)
         }
     }
 
-    cap_prev = GPIO_IDR & (1UL << SIG_PIN);
-    cap_n = 0;
     {
         uint32_t last_led = now_cycles();
         for (;;) {
-            signal_poll();
-            /* LED every 1 ms, independent of signal:
-             * v0.7 updated it only after a blocking
-             * capture returned, freezing the pattern. */
+            int n = capture_burst();
+            if (n > 0)
+                decode_burst(n);
+            /* LED between bursts (capture timeout is
+             * 1 ms with no signal, one frame period
+             * with signal); never inside capture. */
             if (now_cycles() - last_led >=
                 1000UL * CYCLES_PER_US) {
                 last_led = now_cycles();
