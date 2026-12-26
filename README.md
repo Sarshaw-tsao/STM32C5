@@ -62,3 +62,9 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   回覆；BootInit 前短命令沉默、CMD_RUN 恰 4 bytes
   防斷線暫態跳 app。等待燈每秒亮 150 ms。
   clang+lld 通過，未上板。
+- 2026-12-26：Bootloader v0.5 上板 InitFlash 已過、
+  寫入卡 cmd_DeviceWrite。v0.6：寫入路徑退回 v0.2/v0.3
+  已驗證形式——ERASE_FLASH 改回 no-op ACK、PROG/ERASE
+  回覆取消 700 µs idle-drain（兩者為 v0.4 新增嫌疑，
+  假設未證實）；v0.5 InitFlash/斷線修正保留。
+  等待燈每秒亮 100 ms。clang+lld 通過，未上板。

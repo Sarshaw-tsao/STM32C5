@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.5 initflash/disconnect fix
+/* AM32 bootloader, STM32C5 v0.6 devicewrite fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -82,6 +82,19 @@
  *     table extended to the 16 core entries so a stray
  *     exception faults visibly instead of vectoring
  *     into .devinfo bytes.
+ *   - v0.6 (2026-12-26, v0.5 bench: InitFlash fixed,
+ *     write stuck at cmd_DeviceWrite): write path
+ *     reverted to the proven v0.2/v0.3 form. The two
+ *     v0.4 additions on that path are the suspects
+ *     (hypothesis, not bench-proven): real ERASE_FLASH
+ *     page erase (erase time vs FC ACK window unknown)
+ *     and the 700 us idle-drain before PROG/ERASE ACK.
+ *     ERASE_FLASH is a no-op ACK again; page erase
+ *     happens inside save_flash at page start with
+ *     blank-skip + identical-data fast ACK (fix 5),
+ *     which already wrote successfully in v0.2.
+ *     PROG/ERASE replies are immediate, no drain.
+ *     v0.5 InitFlash/disconnect fixes retained.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -112,7 +125,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 5U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 6U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -198,8 +211,8 @@ static void delay_us(uint32_t us)
 /* Polarity assumed active-high (Nucleo convention; the
  * 2026-12-26 bench report confirmed ~1 Hz but not duty).
  * Patterns stay distinguishable if inverted.
- *   waiting (no session): single 150 ms blink per second
- *                         (v0.5 marker; v0.4 200 ms, v0.3 300 ms)
+ *   waiting (no session): single 100 ms blink per second
+ *                         (v0.6 marker; v0.5 150 ms, v0.4 200 ms)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              100/100 ms for 1 s, then session
  *   write OK:             solid on 500 ms, then session
@@ -239,7 +252,7 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 150UL;
+        on = t < 100UL;
     }
     led_set(on);
 }
@@ -323,7 +336,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.5";
+    "AM32_STM32C5_BOOTLOADER_V0.6";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -367,27 +380,8 @@ static void tx_byte(uint8_t data)
     GPIO_BSRR = (1UL << SIG_PIN);            /* stop bit high */
     /* caller holds stop 1 bit time (fix 4) */
 }
-/* Wait until the line has sat idle-high for 700 us
- * (just over one 19200 byte time) before driving it,
- * max 5 ms. A PROG that overran the FC ~40 ms ACK
- * window finishes while the FC may be retransmitting;
- * driving the ACK into that burst corrupts both. */
-static void wait_line_idle(void)
+static void tx_string(const uint8_t *data, uint32_t len)
 {
-    uint32_t t0 = now_cycles();
-    uint32_t stable_since = t0;
-    while (elapsed_us(t0) < 5000UL) {
-        if (!sig_read()) {
-            stable_since = now_cycles();
-        } else if (elapsed_us(stable_since) >= 700UL) {
-            return;
-        }
-        led_update();
-    }
-}
-static void tx_string(const uint8_t *data, uint32_t len, bool drain)
-{
-    if (drain) wait_line_idle();
     sig_output_high();
     delay_us(BIT_US_X12 / 12UL);             /* turnaround idle */
     for (uint32_t i = 0; i < len; i++) {
@@ -396,8 +390,7 @@ static void tx_string(const uint8_t *data, uint32_t len, bool drain)
     }
     sig_input();
 }
-static void tx_one(uint8_t c) { tx_string(&c, 1UL, false); }
-static void tx_one_drain(uint8_t c) { tx_string(&c, 1UL, true); }
+static void tx_one(uint8_t c) { tx_string(&c, 1UL); }
 
 /* ---- CRC16 (reflected, poly 0xA001) ---------------------------- */
 static uint16_t crc16(const uint8_t *p, uint32_t len)
@@ -559,16 +552,12 @@ static uint32_t continue_address;
 
 static void send_ack(void)     { tx_one(0x30U); }
 static void send_bad(void)     { tx_one(0xC1U); led_bad_blink(); }
-/* After a flash op the reply may be late vs the FC ACK
- * window; only these drain the line first (v0.5). */
-static void send_ack_drain(void) { tx_one_drain(0x30U); }
-static void send_bad_drain(void) { tx_one_drain(0xC1U); led_bad_blink(); }
 static void send_bad_crc(void) { tx_one(0xC2U); led_bad_blink(); }
 static void send_device_info(void)
 {
     /* length byte in devinfo is informational; send the
      * 9 deviceInfo bytes exactly as MCXA174 verified. */
-    tx_string(devinfo.device_info, 9UL, false);
+    tx_string(devinfo.device_info, 9UL);
     initialized = true;
     led_session = true;
     led_epoch_cycles = now_cycles();
@@ -663,10 +652,10 @@ static void decode(void)
              * hit the identical-data fast ACK. Only the
              * CONTINUE magic advances. */
             continue_address = cur_address + payload_size;
-            send_ack_drain();
+            send_ack();
             led_event(true, 500UL);   /* write OK */
         } else {
-            send_bad_drain();
+            send_bad();
         }
         return;
     }
@@ -715,21 +704,12 @@ static void decode(void)
             !writable(cur_address - FLASH_BASE, 1UL)) {
             send_bad(); return;
         }
-        /* v0.4: really erase here, outside the PROG ACK
-         * window. Blank page ACKs at once (idempotent
-         * retry). PROG page-start erase is the fallback
-         * for hosts that never send ERASE_FLASH. */
-        {
-            uint32_t page = (cur_address - FLASH_BASE) &
-                            ~(PAGE_SIZE - 1UL);
-            led_set(true);
-            if (page_blank(page) || flash_erase_page(page)) {
-                send_ack_drain();
-                led_event(true, 500UL);
-            } else {
-                send_bad_drain();
-            }
-        }
+        /* v0.6: no-op ACK, as in proven v0.2/v0.3.
+         * Real page erase here (v0.4) is a DeviceWrite
+         * suspect: erase time vs the FC ACK window is
+         * unmeasured. save_flash erases at page start
+         * with blank-skip + identical-data fast ACK. */
+        send_ack();
         return;
     case CMD_READ_FLASH: {
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
@@ -748,7 +728,7 @@ static void decode(void)
         out[out_len] = (uint8_t)(crc & 0xFFU);
         out[out_len + 1] = (uint8_t)(crc >> 8);
         out[out_len + 2] = 0x30U;
-        tx_string(out, out_len + 3UL, false);
+        tx_string(out, out_len + 3UL);
         led_event(false, 1000UL);     /* read OK */
         continue_address = cur_address + out_len;
         cur_address = 0UL;

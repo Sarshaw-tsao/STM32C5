@@ -125,3 +125,19 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   app。若仍卡 InitFlash，回報 LED 是 session 500/500、
   三閃還是等待單閃。clang -Werror + lld link 通過，
   未 arm-gcc build、未上板。
+
+- v0.6（2026-12-26，v0.5 上板：InitFlash 已過、寫入卡
+  cmd_DeviceWrite）：寫入路徑退回已驗證的 v0.2/v0.3 形式。
+  v0.4 在此路徑新增的兩項是嫌疑（假設，未上板證實）：
+  ERASE_FLASH 真 page erase（erase 時間對 FC ACK 窗口
+  未量測）、PROG/ERASE ACK 前 700 µs idle-drain。
+  ERASE_FLASH 改回 no-op ACK；page erase 在 save_flash
+  頁首做，blank 跳過＋相同資料快速 ACK（v0.2 已寫入
+  成功）。PROG/ERASE 回覆立即送出、無 drain。v0.5 的
+  InitFlash/斷線修正保留。等待燈每秒亮 100 ms 作 v0.6
+  標記，版本字串 V0.6、EEPROM byte 2 = 6。判讀：
+  ST-LINK 燒 bootloader.hex（每秒亮 100 ms = v0.6），
+  configurator 刷 app.hex 應過 cmd_DeviceWrite 連續跑；
+  若仍卡，回報卡在幾 %、LED 是恆亮、三閃還是
+  session 500/500。clang -Werror + lld link 通過，
+  未 arm-gcc build、未上板。
