@@ -106,3 +106,22 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   bootloader.hex（每秒亮 200 ms = v0.4），再 configurator
   刷 app.hex；進度應過 1% 連續跑，page 邊界短暫停頓正常。
   clang -Werror + lld link 通過，未 arm-gcc build、未上板。
+
+- v0.5（2026-12-26，v0.4 上板：啟動燈正常、接 FC 閃爍加快後
+  恢復、read 卡 cmd_DeviceInitFlash、FC 斷線偶爾崩潰）：
+  700 µs idle-drain 只保留在 PROG/ERASE 回覆前（遲到 ACK
+  防撞的原用途）；deviceInfo/READ/一般 ACK 立即回覆如
+  v0.3——判讀為 drain 把 deviceInfo 延過 FC InitFlash
+  回覆窗口（假設：session 燈顯示 deviceInfo 已送、
+  configurator 沒接受）。BootInit 前的短命令改沉默：
+  DShot 垃圾解碼不再回 BAD 跟 FC 對驅，斷線暫態解成
+  00 00 00 00 不再 CMD_RUN 跳進 app（看起來像崩潰）；
+  CMD_RUN 要求恰 4 bytes。Vector table 補滿 16 個 core
+  entries，異常進 fault 燈而非跳進 .devinfo。等待燈
+  每秒亮 150 ms 作 v0.5 標記，版本字串 V0.5、EEPROM
+  byte 2 = 5。判讀：ST-LINK 燒 bootloader.hex（每秒亮
+  150 ms = v0.5）；接 FC 不應再閃爍加快；configurator
+  Read 應過 cmd_DeviceInitFlash；斷開 FC 不應崩潰/跳
+  app。若仍卡 InitFlash，回報 LED 是 session 500/500、
+  三閃還是等待單閃。clang -Werror + lld link 通過，
+  未 arm-gcc build、未上板。

@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.4 prog/erase/ack fix
+/* AM32 bootloader, STM32C5 v0.5 initflash/disconnect fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -64,6 +64,24 @@
  *     deaf RX eating FC retries), and every TX first
  *     waits for the line to sit idle-high 700 us so a
  *     late ACK cannot collide with an FC retry burst.
+ *   - v0.5 (2026-12-26, v0.4 bench: read stuck at
+ *     cmd_DeviceInitFlash, occasional crash on FC
+ *     disconnect): the 700 us idle-drain is now ONLY
+ *     before PROG/ERASE replies (the late-ACK case it
+ *     was for). deviceInfo/READ/normal ACK reply at
+ *     once, as in working v0.3 -- the drain delayed
+ *     deviceInfo past the FC InitFlash reply window
+ *     (hypothesis; session LED showed deviceInfo was
+ *     sent, configurator never accepted it). Short
+ *     commands before BootInit are now silent: DShot
+ *     garbage decoded at 19200 no longer earns a BAD
+ *     driven against the FC output, and a disconnect
+ *     transient decoding as 00 00 00 00 can no longer
+ *     CMD_RUN-jump into the app (looked like a crash).
+ *     CMD_RUN also requires exactly 4 bytes. Vector
+ *     table extended to the 16 core entries so a stray
+ *     exception faults visibly instead of vectoring
+ *     into .devinfo bytes.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -94,7 +112,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 4U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 5U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -180,8 +198,8 @@ static void delay_us(uint32_t us)
 /* Polarity assumed active-high (Nucleo convention; the
  * 2026-12-26 bench report confirmed ~1 Hz but not duty).
  * Patterns stay distinguishable if inverted.
- *   waiting (no session): single 200 ms blink per second
- *                         (v0.4 marker; v0.3 300 ms, v0.2 100 ms)
+ *   waiting (no session): single 150 ms blink per second
+ *                         (v0.5 marker; v0.4 200 ms, v0.3 300 ms)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              100/100 ms for 1 s, then session
  *   write OK:             solid on 500 ms, then session
@@ -221,7 +239,7 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 200UL;
+        on = t < 150UL;
     }
     led_set(on);
 }
@@ -305,7 +323,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.4";
+    "AM32_STM32C5_BOOTLOADER_V0.5";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -367,9 +385,9 @@ static void wait_line_idle(void)
         led_update();
     }
 }
-static void tx_string(const uint8_t *data, uint32_t len)
+static void tx_string(const uint8_t *data, uint32_t len, bool drain)
 {
-    wait_line_idle();
+    if (drain) wait_line_idle();
     sig_output_high();
     delay_us(BIT_US_X12 / 12UL);             /* turnaround idle */
     for (uint32_t i = 0; i < len; i++) {
@@ -378,7 +396,8 @@ static void tx_string(const uint8_t *data, uint32_t len)
     }
     sig_input();
 }
-static void tx_one(uint8_t c) { tx_string(&c, 1UL); }
+static void tx_one(uint8_t c) { tx_string(&c, 1UL, false); }
+static void tx_one_drain(uint8_t c) { tx_string(&c, 1UL, true); }
 
 /* ---- CRC16 (reflected, poly 0xA001) ---------------------------- */
 static uint16_t crc16(const uint8_t *p, uint32_t len)
@@ -540,12 +559,16 @@ static uint32_t continue_address;
 
 static void send_ack(void)     { tx_one(0x30U); }
 static void send_bad(void)     { tx_one(0xC1U); led_bad_blink(); }
+/* After a flash op the reply may be late vs the FC ACK
+ * window; only these drain the line first (v0.5). */
+static void send_ack_drain(void) { tx_one_drain(0x30U); }
+static void send_bad_drain(void) { tx_one_drain(0xC1U); led_bad_blink(); }
 static void send_bad_crc(void) { tx_one(0xC2U); led_bad_blink(); }
 static void send_device_info(void)
 {
     /* length byte in devinfo is informational; send the
      * 9 deviceInfo bytes exactly as MCXA174 verified. */
-    tx_string(devinfo.device_info, 9UL);
+    tx_string(devinfo.device_info, 9UL, false);
     initialized = true;
     led_session = true;
     led_epoch_cycles = now_cycles();
@@ -602,13 +625,20 @@ static void decode(void)
                 return;
             }
         }
-        led_bad_blink();
+        if (initialized) led_bad_blink();
         return;
     }
 
+    /* No session yet: silence. DShot garbage and
+     * disconnect transients decode as short commands;
+     * answering BAD drives PA15 against the FC, and
+     * 00 00 00 00 would CMD_RUN into the app. The
+     * official flow always BootInits first. */
+    if (!initialized) return;
+
     switch (cmd) {
     case CMD_RUN:
-        if (rx_count >= 4UL && rx_buf[1] == 0U &&
+        if (rx_count == 4UL && rx_buf[1] == 0U &&
             rx_buf[2] == 0U && rx_buf[3] == 0U) {
             jump_to_app();
         }
@@ -633,10 +663,10 @@ static void decode(void)
              * hit the identical-data fast ACK. Only the
              * CONTINUE magic advances. */
             continue_address = cur_address + payload_size;
-            send_ack();
+            send_ack_drain();
             led_event(true, 500UL);   /* write OK */
         } else {
-            send_bad();
+            send_bad_drain();
         }
         return;
     }
@@ -694,10 +724,10 @@ static void decode(void)
                             ~(PAGE_SIZE - 1UL);
             led_set(true);
             if (page_blank(page) || flash_erase_page(page)) {
-                send_ack();
+                send_ack_drain();
                 led_event(true, 500UL);
             } else {
-                send_bad();
+                send_bad_drain();
             }
         }
         return;
@@ -718,7 +748,7 @@ static void decode(void)
         out[out_len] = (uint8_t)(crc & 0xFFU);
         out[out_len + 1] = (uint8_t)(crc >> 8);
         out[out_len + 2] = 0x30U;
-        tx_string(out, out_len + 3UL);
+        tx_string(out, out_len + 3UL, false);
         led_event(false, 1000UL);     /* read OK */
         continue_address = cur_address + out_len;
         cur_address = 0UL;
@@ -842,6 +872,12 @@ static const uint32_t vector_table[] = {
     (uint32_t)MemManage_Handler,
     (uint32_t)BusFault_Handler,
     (uint32_t)UsageFault_Handler,
+    0, 0, 0, 0,                       /* reserved */
+    (uint32_t)fault_blink,            /* SVCall */
+    (uint32_t)fault_blink,            /* DebugMon */
+    0,                                /* reserved */
+    (uint32_t)fault_blink,            /* PendSV */
+    (uint32_t)fault_blink,            /* SysTick */
 };
 
 int main(void)
