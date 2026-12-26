@@ -53,8 +53,9 @@
  * signature is decided.
  *
  * Deviations, deliberate for bench discrimination:
- *   - No auto-jump to app. Stays in bootloader until
- *     CMD_RUN (jumps only if app vector looks valid).
+ *   - v0.12: DShot fast-edge stream before any session
+ *     auto-jumps to a valid app (see
+ *     dshot_autojump_check); passthrough stays here.
  *   - v0.4 (2026-12-26, app flash stuck at 1%):
  *     ERASE_FLASH now really erases the page at
  *     cur_address (blank page skipped), so page erase
@@ -256,7 +257,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 11U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 12U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -350,8 +351,8 @@ static void delay_us(uint32_t us)
  * Patterns stay distinguishable if inverted. v0.7 split
  * the old ambiguous fast blink (fault vs read-OK vs
  * repeated BAD all looked alike on the bench):
- *   waiting (no session): six 60 ms blinks per second
- *                         (v0.11 marker; v0.10 five)
+ *   waiting (no session): seven 40 ms blinks per second
+ *                         (v0.12 marker; v0.11 six)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              double blink 150/150 ms x2
  *   write OK:             solid on 500 ms, then session
@@ -426,11 +427,8 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 60UL || (t >= 160UL && t < 220UL) ||
-             (t >= 320UL && t < 380UL) ||
-             (t >= 480UL && t < 540UL) ||
-             (t >= 640UL && t < 700UL) ||
-             (t >= 800UL && t < 860UL);
+        /* v0.12 marker: seven 40 ms blinks, 100 ms pitch */
+        on = t < 700UL && (t % 100UL) < 40UL;
     }
     led_set(on);
 }
@@ -530,7 +528,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.11";
+    "AM32_STM32C5_BOOTLOADER_V0.12";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -851,13 +849,19 @@ static bool writable(uint32_t offset, uint32_t len)
            offset + len <= LAYOUT_END && offset + len >= offset;
 }
 
+static bool app_vector_valid(void)
+{
+    uint32_t sp = *(volatile uint32_t *)(uintptr_t)(FLASH_BASE + APP_OFFSET);
+    uint32_t pc = *(volatile uint32_t *)(uintptr_t)(FLASH_BASE + APP_OFFSET + 4UL);
+    return sp >= 0x20000000UL && sp <= 0x20010000UL &&
+           pc >= FLASH_BASE + APP_OFFSET &&
+           pc < FLASH_BASE + LAYOUT_END && (pc & 1UL) != 0UL;
+}
 static void jump_to_app(void)
 {
     uint32_t sp = *(volatile uint32_t *)(uintptr_t)(FLASH_BASE + APP_OFFSET);
     uint32_t pc = *(volatile uint32_t *)(uintptr_t)(FLASH_BASE + APP_OFFSET + 4UL);
-    if (sp < 0x20000000UL || sp > 0x20010000UL ||
-        pc < FLASH_BASE + APP_OFFSET ||
-        pc >= FLASH_BASE + LAYOUT_END || (pc & 1UL) == 0UL) {
+    if (!app_vector_valid()) {
         send_bad(3UL);
         return;
     }
@@ -1150,6 +1154,63 @@ static uint32_t cmd_expected_len(uint8_t cmd)
     }
 }
 
+/* v0.12 (2026-12-26 bench: app v0.15 LED frequency
+ * showed no obvious change with throttle): the
+ * bootloader never auto-jumped, and CMD_RUN only
+ * jumps after a successful PROG in the same session
+ * (v0.9). So after any reset / power cycle /
+ * reconnect the board sat in the bootloader waiting
+ * pattern forever and the app never ran -- throttle
+ * changes could not move the LED, however good the
+ * app decode was. Real AM32/BLHeli bootloaders jump
+ * to the app when the signal is not a bootloader
+ * session. Discriminator that cannot break the
+ * proven configurator path: DShot edges are
+ * 0.42..5 us apart (600/300/150), while 19200
+ * passthrough bits are 52 us and PWM pulses are
+ * >= 4 us wide with >= 100 us spacing. Before any
+ * session exists, sample PA15 for up to 250 us
+ * (bail on the first slow interval, so a
+ * passthrough byte starting inside the sample
+ * loses at most its first edge or two -- BootInit
+ * leading zeros, never the signature tail);
+ * >= 8 edge intervals under 10 us = DShot stream,
+ * jump to a valid app at once. Passthrough idle /
+ * BootInit / commands never produce 8 such
+ * intervals, and once a session exists this check
+ * never runs, so search/read/write are untouched.
+ * No valid app: stay in bootloader (silent, never
+ * drive BAD against the FC output). */
+static void dshot_autojump_check(void)
+{
+    if (initialized || incoming_payload)
+        return;
+    if (!app_vector_valid())
+        return;
+    uint32_t t0 = now_cycles();
+    uint32_t last_edge = t0;
+    bool have_edge = false;
+    bool prev = sig_read();
+    uint32_t fast = 0;
+    while (elapsed_us(t0) < 250UL) {
+        bool cur = sig_read();
+        if (cur != prev) {
+            prev = cur;
+            uint32_t now = now_cycles();
+            if (have_edge) {
+                if ((uint32_t)(now - last_edge) >=
+                        10UL * CYCLES_PER_US)
+                    break;  /* slow interval: not DShot */
+                if (++fast >= 8UL)
+                    jump_to_app();   /* never returns */
+            }
+            have_edge = true;
+            last_edge = now;
+        }
+    }
+    led_update();
+}
+
 static void receive_burst(void)
 {
     rx_count = 0;
@@ -1274,6 +1335,7 @@ int main(void)
 
     led_epoch_cycles = now_cycles();
     for (;;) {
+        dshot_autojump_check();
         receive_burst();
     }
 }

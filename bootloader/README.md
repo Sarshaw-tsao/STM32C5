@@ -269,3 +269,24 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   6=program、7=verify，計數後 1.2 秒暗 pause），
   數次數回報；不會再跳 app 蓋掉。clang -Werror + lld
   link 通過，未 arm-none-eabi-gcc build、未上板。
+- v0.12（2026-12-26，app v0.15 上板 LED 頻率看不出
+  明顯變化）：根因判讀——bootloader 從不自動跳 app，
+  CMD_RUN 又只在本 session 成功 PROG 後才跳（v0.9），
+  所以 reset/斷電重連後板子永遠停在 bootloader 等待
+  燈、app 根本沒跑，油門怎麼調 LED 都不變。修：
+  session 建立前偵測 PA15 快邊沿（DShot 邊沿間隔
+  0.42–5µs；19200 passthrough bit 52µs、PWM 間隔
+  ≥100µs），250µs 取樣內 ≥8 個 <10µs 間隔即自動
+  跳有效 app；遇慢間隔立即結束取樣，passthrough
+  至多損失開頭一兩個 edge（BootInit 前導零、簽名
+  尾端不受影響）；session 建立後不再偵測，search/
+  read/write 路徑不動。無有效 app 時沉默留在
+  bootloader。等待燈改每秒七短閃（40ms）作 v0.12
+  標記，版本字串 V0.12、EEPROM byte 2 = 12。判讀：
+  ST-LINK 燒 bootloader.hex（每秒七短閃 = v0.12），
+  configurator 刷 app.hex 後 reset/接 FC 送 DShot，
+  應自動進 app（開機標記 200ms×4）再依 PWM 閃爍；
+  configurator search/read/write 應與 v0.11 相同。
+  clang -Werror + lld link 通過（.text 0x1737、
+  .file_name 0x0800DFE0），未 arm-none-eabi-gcc
+  build、未上板。

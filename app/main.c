@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.15 bench bring-up
+/* AM32 app firmware, STM32C5 v0.16 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -158,7 +158,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.15";
+static const char app_version[] = "AM32_STM32C5_APP_V0.16";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -641,7 +641,12 @@ static void led_update(void)
         uint32_t half_ms = 500UL / hz;
         led_set((ms % (2UL * half_ms)) < half_ms);
     } else if (fresh_edge) {
-        led_set((ms % 200UL) < 100UL); /* fail: continuous 100/100 */
+        /* v0.16: decode-fail was continuous 100/100
+         * = 5 Hz, indistinguishable from PWM 1700's
+         * 5 Hz success pattern. Three blinks per 2 s
+         * group cannot be mistaken for any 1..7 Hz
+         * throttle frequency. */
+        led_set(blink_group(ms, 3UL));
     } else {
         led_set(blink_group(ms, 1UL)); /* no edges */
     }
@@ -741,10 +746,15 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.15 marker: 25 ms on/off x15. */
-    for (int i = 0; i < 15; i++) {
-        led_set(true);  delay_us(25000UL);
-        led_set(false); delay_us(25000UL);
+    /* v0.16 marker: 200 ms on/off x4 -- slow enough
+     * to see with the eye (v0.15 25 ms x15 read as a
+     * dim flicker and could not prove app entry).
+     * With bootloader v0.12 this plays right after
+     * DShot is detected, no configurator CMD_RUN
+     * needed. */
+    for (int i = 0; i < 4; i++) {
+        led_set(true);  delay_us(200000UL);
+        led_set(false); delay_us(200000UL);
     }
 
     if (!settings_present()) {
