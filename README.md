@@ -94,3 +94,12 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   後的 payload）；CMD_RUN 僅在本 session 成功 PROG
   後才跳 app（垃圾解碼跳 app 嫌疑）。等待每秒四
   短閃。clang+lld 通過，未上板。
+- 2026-12-26：Bootloader v0.9 上板仍卡 cmd_DeviceWrite
+  1%、LED 持續每秒四短閃（等待燈）、無 BAD。等待燈
+  證明該次開機沒進 session，但 configurator 已在
+  retry DeviceWrite——板子/host session 認知不一致，
+  v0.5 pre-BootInit 沉默吞掉所有 retry。v0.10：
+  CRC 正確的已知命令自動恢復 session 並回覆，CRC
+  錯誤/未知仍沉默，CMD_RUN 門檻不變，streaming
+  decode pre-session 啟用。等待每秒五短閃。
+  clang+lld 通過，未上板。

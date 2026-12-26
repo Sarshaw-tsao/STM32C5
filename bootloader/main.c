@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.9 BAD-readable + payload-gap fix
+/* AM32 bootloader, STM32C5 v0.10 session-recovery fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -172,6 +172,28 @@
  *     pattern, configurator stuck at DeviceWrite);
  *     CMD_RUN now jumps only after a successful
  *     PROG in this session, otherwise ACKs and stays.
+ *   - v0.10 (2026-12-26, v0.9 bench: still stuck at
+ *     cmd_DeviceWrite 1%, LED continuous four short
+ *     blinks/sec = waiting pattern, no BAD count):
+ *     the waiting pattern proves send_device_info()
+ *     never ran this boot -- no session. Yet the
+ *     configurator was already past InitFlash and
+ *     retrying DeviceWrite, so board and host
+ *     disagreed about session state (board reset /
+ *     reflashed between connect and write, or a
+ *     reset mid-flash; exact trigger unconfirmed).
+ *     v0.5 silence for pre-BootInit short commands
+ *     then made every write retry invisible: no ACK,
+ *     no BAD, waiting LED forever. Fix: session
+ *     recovery -- a CRC-valid known command is proof
+ *     of a real FC (DShot garbage fails CRC), so it
+ *     establishes the session and is answered, even
+ *     without BootInit. CRC-invalid or unknown
+ *     pre-session input stays silent (v0.5 lesson
+ *     kept), and CMD_RUN still needs a session plus
+ *     a successful PROG. Streaming decode also runs
+ *     pre-session now, else SET_BUFFER+payload merged
+ *     into one long burst and was discarded whole.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -202,7 +224,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 9U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 10U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -296,8 +318,8 @@ static void delay_us(uint32_t us)
  * Patterns stay distinguishable if inverted. v0.7 split
  * the old ambiguous fast blink (fault vs read-OK vs
  * repeated BAD all looked alike on the bench):
- *   waiting (no session): four 60 ms blinks per second
- *                         (v0.9 marker; v0.8 triple)
+ *   waiting (no session): five 60 ms blinks per second
+ *                         (v0.10 marker; v0.9 quadruple)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              double blink 150/150 ms x2
  *   write OK:             solid on 500 ms, then session
@@ -367,7 +389,8 @@ static void led_update(void)
     } else {
         on = t < 60UL || (t >= 180UL && t < 240UL) ||
              (t >= 360UL && t < 420UL) ||
-             (t >= 540UL && t < 600UL);
+             (t >= 540UL && t < 600UL) ||
+             (t >= 720UL && t < 780UL);
     }
     led_set(on);
 }
@@ -465,7 +488,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.9";
+    "AM32_STM32C5_BOOTLOADER_V0.10";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -717,6 +740,27 @@ static void send_bad(uint32_t reason)
     led_bad_blink(reason);
 }
 static void send_bad_crc(void) { tx_one(0xC2U); led_bad_blink(2UL); }
+/* CRC failure: answer only inside a session. Before
+ * BootInit this is DShot garbage / disconnect noise;
+ * driving BAD against the FC output was the v0.5
+ * bench problem. */
+static void crc_fail(void)
+{
+    if (initialized) send_bad_crc();
+}
+/* Session recovery (v0.10): a CRC-valid known command
+ * proves a real FC even if BootInit was missed (board
+ * reset/reflashed between configurator connect and
+ * write). Establish the session so write retries get
+ * ACK/BAD instead of v0.5 silence forever. */
+static void session_recover(void)
+{
+    if (!initialized) {
+        initialized = true;
+        led_session = true;
+        led_epoch_cycles = now_cycles();
+    }
+}
 static void send_device_info(void)
 {
     /* length byte in devinfo is informational; send the
@@ -783,15 +827,15 @@ static void decode(void)
         return;
     }
 
-    /* No session yet: silence. DShot garbage and
-     * disconnect transients decode as short commands;
-     * answering BAD drives PA15 against the FC, and
-     * 00 00 00 00 would CMD_RUN into the app. The
-     * official flow always BootInits first. */
-    if (!initialized) return;
+    /* No session yet (v0.10): CRC-valid known commands
+     * recover the session (see session_recover);
+     * CRC-invalid / unknown input stays silent, so
+     * DShot garbage still earns no driven reply and
+     * 00 00 00 00 still cannot CMD_RUN into the app. */
 
     switch (cmd) {
     case CMD_RUN:
+        if (!initialized) return;
         if (rx_count == 4UL && rx_buf[1] == 0U &&
             rx_buf[2] == 0U && rx_buf[3] == 0U) {
             /* v0.9: only jump after a successful PROG
@@ -809,9 +853,10 @@ static void decode(void)
         return;
     case CMD_PROG_FLASH: {
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
-            send_bad_crc(); return;
+            crc_fail(); return;
         }
-        if (!initialized || cur_is_devinfo ||
+        session_recover();
+        if (cur_is_devinfo ||
             !writable(cur_address - FLASH_BASE, payload_size)) {
             send_bad(3UL); return;
         }
@@ -837,8 +882,9 @@ static void decode(void)
     }
     case CMD_SET_ADDRESS: {
         if (rx_count < 6UL || !check_crc(rx_buf, 4UL)) {
-            send_bad_crc(); return;
+            crc_fail(); return;
         }
+        session_recover();
         uint32_t addr = ((uint32_t)rx_buf[2] << 8) | rx_buf[3];
         cur_is_devinfo = false;
         if (addr == ADDR_MAGIC_EEPROM) {
@@ -860,23 +906,26 @@ static void decode(void)
     }
     case CMD_SET_BUFFER:
         if (rx_count < 6UL || !check_crc(rx_buf, 4UL)) {
-            send_bad_crc(); return;
+            crc_fail(); return;
         }
+        session_recover();
         payload_size = (rx_buf[2] == 1U) ? 256UL : rx_buf[3];
         if (payload_size == 0UL) { send_bad(3UL); return; }
         incoming_payload = true;
         return; /* no ACK, upstream invariant */
     case CMD_KEEP_ALIVE:
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
-            send_bad_crc(); return;
+            crc_fail(); return;
         }
+        session_recover();
         tx_one(0xC1U);
         return;
     case CMD_ERASE_FLASH:
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
-            send_bad_crc(); return;
+            crc_fail(); return;
         }
-        if (!initialized || cur_is_devinfo ||
+        session_recover();
+        if (cur_is_devinfo ||
             !writable(cur_address - FLASH_BASE, 1UL)) {
             send_bad(3UL); return;
         }
@@ -901,8 +950,9 @@ static void decode(void)
         return;
     case CMD_READ_FLASH: {
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
-            send_bad_crc(); return;
+            crc_fail(); return;
         }
+        session_recover();
         if (cur_address == 0UL) { send_bad(3UL); return; }
         uint32_t out_len = rx_buf[1] ? rx_buf[1] : 256UL;
         if (!cur_is_devinfo &&
@@ -924,7 +974,7 @@ static void decode(void)
         return;
     }
     default:
-        send_bad(5UL);
+        if (initialized) send_bad(5UL);
         return;
     }
 }
@@ -1062,7 +1112,7 @@ static void receive_burst(void)
             return;
         }
         /* streaming command decode (v0.7) */
-        if (initialized && !incoming_payload && rx_count >= 1UL) {
+        if (!incoming_payload && rx_count >= 1UL) {
             uint32_t exp = cmd_expected_len(rx_buf[0]);
             if (exp != 0UL && rx_count >= exp) {
                 decode();

@@ -216,3 +216,29 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   6=program、7=verify，計數後有 1.2 秒暗 pause），
   恆亮每秒暗 blip 才是 fault。clang -Werror + lld
   link 通過，未 arm-none-eabi-gcc build、未上板。
+
+- v0.10（2026-12-26，v0.9 上板：仍卡 cmd_DeviceWrite 1%、
+  LED 持續每秒四短閃、無 BAD 慢閃）：四短閃是等待燈，
+  證明這次開機 send_device_info() 從未執行、沒有
+  session；但 configurator 已過 InitFlash 在 retry
+  DeviceWrite，板子與 host 對 session 狀態認知不一致
+  （connect 與 write 之間板子 reset/重燒，或刷機中
+  reset；確切觸發未確認）。v0.5 起 pre-BootInit 短命令
+  一律沉默，於是每次 write retry 都無 ACK、無 BAD、
+  等待燈永遠不變。修法 session recovery：CRC 正確的
+  已知命令即證明是真 FC（DShot 垃圾過不了 CRC），
+  直接建立 session 並回覆，不必等 BootInit；CRC 錯誤/
+  未知命令 pre-session 仍沉默（保留 v0.5 教訓），
+  CMD_RUN 仍需 session + 本 session 成功 PROG。
+  Streaming decode pre-session 也啟用，否則
+  SET_BUFFER+payload 黏成一長 burst 被整包丟棄。
+  等待燈改每秒五短閃作 v0.10 標記，版本字串 V0.10、
+  EEPROM byte 2 = 10。判讀：ST-LINK 燒
+  bootloader.hex（每秒五短閃 = v0.10），configurator
+  重新 connect 後刷 app.hex 應過 1%；接上 FC 開始
+  刷機後 LED 應離開五短閃（session 500/500 或寫入
+  圖案）。若仍卡且 LED 變 session/BAD 計數，數 BAD
+  次數回報（2=CRC、3=範圍、4=erase、5=未知、
+  6=program、7=verify）。clang -Werror + lld link
+  通過（.text 0x158b、.file_name 0x0800DFE0），未
+  arm-none-eabi-gcc build、未上板。
