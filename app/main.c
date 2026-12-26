@@ -133,7 +133,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.4";
+static const char app_version[] = "AM32_STM32C5_APP_V0.5";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout): AM32
  * configurator parses the .hex for this record and

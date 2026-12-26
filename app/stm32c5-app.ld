@@ -49,12 +49,17 @@ SECTIONS
     } > RAM
 
     /* file name record at 0x0800DFE0, 32 B: configurator
-     * requires it in the hex (AM32 FILE_NAME region) */
+     * requires it in the hex (AM32 FILE_NAME region).
+     * No ". = 0x0800E000" padding line: GNU ld adds the
+     * section VMA to a dot assignment inside a section
+     * (0x0800DFE0+0x0800E000=0x1001BFE0, outside FLASH);
+     * lld does not, so it linked locally but failed with
+     * arm-none-eabi-ld. file_name[32] already fills it. */
     .file_name 0x0800DFE0 :
     {
         KEEP(*(.file_name))
-        . = 0x0800E000;
     } > FLASH
+    ASSERT(SIZEOF(.file_name) == 32, ".file_name must be 32 B")
 
     /DISCARD/ :
     {
