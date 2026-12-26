@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.9 bench bring-up
+/* AM32 app firmware, STM32C5 v0.10 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -129,7 +129,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.9";
+static const char app_version[] = "AM32_STM32C5_APP_V0.10";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -250,6 +250,7 @@ static bool decode_success(uint32_t mode, uint16_t permille)
 static uint32_t cap_edges[64];
 static volatile uint32_t dbg_burst_edges;
 static volatile uint32_t dbg_align_start;
+static volatile uint32_t dbg_idle_high;
 static void decode_pwm_pulse(uint32_t rise, uint32_t fall)
 {
     uint32_t us = (fall - rise) / CYCLES_PER_US;
@@ -327,31 +328,51 @@ static void decode_burst(int n)
 }
 
 /* Capture one burst. Returns edge count, 0 if no
- * signal within 1 ms (caller updates LED). */
+ * signal within 1 ms (caller updates LED).
+ * v0.10 (2026-12-26 bench: v0.9 throttle adjust no
+ * reaction, disconnecting FC gave obvious blink
+ * change): v0.9 armed only on idle-LOW >= 6 us and
+ * ended a burst only on idle-low. If Betaflight has
+ * bidirectional DShot enabled the line is inverted
+ * (idle-HIGH, low pulses): arm never fires, capture
+ * starts on the 1 ms timeout mid-stream and ends on
+ * the 64-edge cap / 3 ms guard, so no burst is ever
+ * frame-aligned and CRC rejects everything -- LED
+ * sits in decode-fail (3 blinks) whatever the
+ * throttle, and only disconnect (edges stop, pull-
+ * down) changes the pattern to 1 blink. That matches
+ * the bench report exactly. Whether bidir is enabled
+ * on KKo's FC is unconfirmed, so v0.10 is polarity-
+ * agnostic instead of assuming: arm/end on EITHER
+ * level stable >= 6 us (intra-frame longest stable
+ * run is 2.5 us at DShot300, 5 us at DShot150 bit-1
+ * high/low pulse, so 6 us stable only occurs between
+ * frames or with no signal). Pulse width between
+ * edge pairs is the same formula for idle-low (high
+ * pulses) and idle-high (low pulses), so decode is
+ * unchanged. dbg_idle_high records the armed level:
+ * 1 = inverted/bidir line, 0 = normal idle-low. */
 static int capture_burst(void)
 {
     const uint32_t mask = 1UL << SIG_PIN;
     const uint32_t idle_cycles = 6UL * CYCLES_PER_US;
     uint32_t t0 = DWT_CYCCNT;
-    uint32_t low_since = t0;
+    uint32_t last_edge = t0;
     bool saw_edge = false;
     uint32_t prev = GPIO_IDR & mask;
-    if (prev)
-        low_since = t0; /* high: idle timer not running */
 
-    /* Arm: wait for idle-low >= 6 us. */
+    /* Arm: wait for either level stable >= 6 us. */
     for (;;) {
         uint32_t cur = GPIO_IDR & mask;
         uint32_t now = DWT_CYCCNT;
         if (cur != prev) {
             prev = cur;
             saw_edge = true;
+            last_edge = now;
             last_edge_cycles = now;
             have_edge = true;
-            if (!cur)
-                low_since = now;
         }
-        if (!cur && now - low_since >= idle_cycles)
+        if (now - last_edge >= idle_cycles)
             break;                  /* armed */
         if (now - t0 >= 1000UL * CYCLES_PER_US) {
             if (!saw_edge)
@@ -359,13 +380,14 @@ static int capture_burst(void)
             break;                  /* unarmed capture */
         }
     }
+    dbg_idle_high = prev ? 1UL : 0UL;
 
     /* Tight capture: IDR read + compare only; CYCCNT
      * on edges and every 16 spins for idle/timeout. */
     int n = 0;
     uint32_t spin = 0;
-    uint32_t last_edge = DWT_CYCCNT;
-    uint32_t cap_t0 = last_edge;
+    uint32_t cap_t0 = DWT_CYCCNT;
+    last_edge = cap_t0;
     prev = GPIO_IDR & mask;
     for (;;) {
         uint32_t cur = GPIO_IDR & mask;
@@ -381,11 +403,10 @@ static int capture_burst(void)
                 break;
         } else if ((++spin & 0xFUL) == 0UL) {
             uint32_t now = DWT_CYCCNT;
-            if (!cur && n > 0 &&
-                now - last_edge > idle_cycles)
+            if (n > 0 && now - last_edge > idle_cycles)
                 break;              /* burst complete */
             if (now - cap_t0 > 3000UL * CYCLES_PER_US)
-                break;              /* stuck line guard */
+                break;              /* stuck/no-signal guard */
         }
     }
     return n;
@@ -507,11 +528,11 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.9 marker: 200 ms on/off x4 (v0.7/v0.8 was
-     * 400/200 x3) so the flashed image is provable. */
-    for (int i = 0; i < 4; i++) {
-        led_set(true);  delay_us(200000UL);
-        led_set(false); delay_us(200000UL);
+    /* v0.10 marker: 100 ms on/off x6 (v0.9 was
+     * 200 ms x4) so the flashed image is provable. */
+    for (int i = 0; i < 6; i++) {
+        led_set(true);  delay_us(100000UL);
+        led_set(false); delay_us(100000UL);
     }
 
     if (!settings_present()) {
