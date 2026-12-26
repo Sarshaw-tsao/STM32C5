@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.7 devicewrite streaming fix
+/* AM32 bootloader, STM32C5 v0.8 flash-timing + LED latch fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -116,6 +116,39 @@
  *     save_flash also accepts non-16-aligned offsets
  *     (merged into the surrounding 128-bit units)
  *     instead of rejecting them.
+ *   - v0.8 (2026-12-26, v0.7 bench: still stuck at
+ *     cmd_DeviceWrite 1%, LED faster than idle and
+ *     faster again with FC removed): two suspects.
+ *     (1) FLASH_ACR reset value 0x27 = LATENCY 7 WS +
+ *     WRHIGHFREQ 2, the 136-144 MHz programming delay
+ *     (RM0522 Table 20); at reset 48 MHz the correct
+ *     setting is 1 WS + WRHIGHFREQ 0 (34-68 MHz row).
+ *     Too-lax WRHIGHFREQ stretches every program/erase
+ *     operation, so erase+256 B program can blow the
+ *     ~40 ms FC ACK window on every retry. ACR is now
+ *     set for 48 MHz at startup. ERASE_FLASH really
+ *     erases again (blank-skip, no idle-drain -- the
+ *     drain, not the erase, was the v0.4 InitFlash
+ *     suspect) so page erase happens in the
+ *     DevicePageErase step, outside the PROG window;
+ *     an FC erase retry hits the blank page and ACKs
+ *     at once. Flash sequence now follows RM0522
+ *     6.3.5/6.3.6 exactly: wait BSY+DBNE+WBNE, clear
+ *     error flags, unlock, clear all other op bits
+ *     (PG/PER/BER/MER/FW) before setting one, verify
+ *     blank after erase and each programmed unit.
+ *     BAD blink count splits the write failure:
+ *     4 = erase, 6 = program, 7 = verify.
+ *     (2) LED faster than idle = BAD event retriggered
+ *     by every FC retry (and by line noise with FC
+ *     removed), restarting the blink each time so the
+ *     count was unreadable. BAD events now latch:
+ *     a new BAD does not restart an active event, so
+ *     the first reason count plays out at fixed
+ *     200/200 ms whatever the line does. led_set only
+ *     writes BSRR on change and led_update is
+ *     throttled to 1 ms, so RX wait loops no longer
+ *     hammer GPIO/division between start edges.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -146,7 +179,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 7U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 8U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -163,6 +196,7 @@
 #define LED_PIN 5UL
 
 #define FLASH_REG_BASE 0x40022000UL
+#define FLASH_ACR  (*(volatile uint32_t *)(FLASH_REG_BASE + 0x000UL))
 #define FLASH_KEYR (*(volatile uint32_t *)(FLASH_REG_BASE + 0x004UL))
 #define FLASH_SR   (*(volatile uint32_t *)(FLASH_REG_BASE + 0x020UL))
 #define FLASH_CR   (*(volatile uint32_t *)(FLASH_REG_BASE + 0x028UL))
@@ -177,6 +211,11 @@
 #define FLASH_CR_PER   (1UL << 2)
 #define FLASH_CR_STRT  (1UL << 5)
 #define FLASH_CR_BKSEL (1UL << 31)
+#define FLASH_CR_FW   (1UL << 4)
+#define FLASH_CR_BER  (1UL << 3)
+#define FLASH_CR_MER  (1UL << 15)
+#define FLASH_CR_OPS  (FLASH_CR_PG | FLASH_CR_PER | FLASH_CR_BER | \
+                       FLASH_CR_MER | FLASH_CR_FW)
 
 #define DEMCR     (*(volatile uint32_t *)0xE000EDFCUL)
 #define DWT_CTRL  (*(volatile uint32_t *)0xE0001000UL)
@@ -234,8 +273,8 @@ static void delay_us(uint32_t us)
  * Patterns stay distinguishable if inverted. v0.7 split
  * the old ambiguous fast blink (fault vs read-OK vs
  * repeated BAD all looked alike on the bench):
- *   waiting (no session): two 60 ms blinks per second
- *                         (v0.7 marker; v0.6 single 100 ms)
+ *   waiting (no session): three 60 ms blinks per second
+ *                         (v0.8 marker; v0.7 double)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              double blink 150/150 ms x2
  *   write OK:             solid on 500 ms, then session
@@ -243,8 +282,10 @@ static void delay_us(uint32_t us)
  *   bad command/CRC:      slow blink count by reason,
  *                         200 ms on / 200 ms off:
  *                         2 = CRC, 3 = address/range,
- *                         4 = save_flash failed,
- *                         5 = unknown/long burst
+ *                         4 = erase failed,
+ *                         5 = unknown/long burst,
+ *                         6 = program failed,
+ *                         7 = verify failed
  *   fault:                40/40 ms forever (much faster
  *                         than anything else)
  * Events are non-blocking (checked in led_update during
@@ -254,12 +295,25 @@ static uint32_t led_epoch_cycles;
 static uint32_t led_event_start_cycles;
 static uint32_t led_event_ms;      /* 0 = no event */
 static uint32_t led_event_kind;    /* 1 solid, 2 read x2, 3 bad */
+static int led_state = -1;
 static void led_set(bool on)
 {
+    if (led_state == (int)on) return;   /* no BSRR hammering */
+    led_state = (int)on;
     GPIO_BSRR = on ? (1UL << LED_PIN) : (1UL << (LED_PIN + 16UL));
 }
+static uint32_t led_last_update_cycles;
 static void led_update(void)
 {
+    /* Throttle: RX wait loops call this every spin;
+     * 1 ms resolution is plenty for every pattern and
+     * keeps division/GPIO out of the start-edge hunt. */
+    uint32_t now = now_cycles();
+    if ((uint32_t)(now - led_last_update_cycles) <
+        CYCLES_PER_US * 1000UL) {
+        return;
+    }
+    led_last_update_cycles = now;
     if (led_event_ms != 0UL) {
         uint32_t e = elapsed_us(led_event_start_cycles) / 1000UL;
         if (e < led_event_ms) {
@@ -280,7 +334,8 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 60UL || (t >= 180UL && t < 240UL);
+        on = t < 60UL || (t >= 180UL && t < 240UL) ||
+             (t >= 360UL && t < 420UL);
     }
     led_set(on);
 }
@@ -297,6 +352,18 @@ static void led_event(bool solid, uint32_t ms)
  * v0.7 lesson: it must also not look like fault.) */
 static void led_bad_blink(uint32_t count)
 {
+    /* Latch (v0.8): FC retries / line noise retriggered
+     * BAD faster than the blink period, restarting it
+     * every time -- LED looked merely "fast" and the
+     * reason count was unreadable, faster still with
+     * FC removed (floating line noise). First reason
+     * plays out in full; later BADs during the event
+     * do not restart it. */
+    if (led_event_ms != 0UL &&
+        elapsed_us(led_event_start_cycles) / 1000UL <
+            led_event_ms) {
+        return;
+    }
     led_event_kind = 3UL;
     led_event_ms = count * 400UL;
     led_event_start_cycles = now_cycles();
@@ -365,7 +432,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.7";
+    "AM32_STM32C5_BOOTLOADER_V0.8";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -448,7 +515,8 @@ static bool check_crc(const uint8_t *p, uint32_t len)
 static bool flash_wait_idle(uint32_t timeout_us)
 {
     uint32_t t0 = now_cycles();
-    while ((FLASH_SR & (FLASH_SR_BSY | FLASH_SR_DBNE)) != 0UL) {
+    while ((FLASH_SR & (FLASH_SR_BSY | FLASH_SR_DBNE |
+                        FLASH_SR_WBNE)) != 0UL) {
         if (elapsed_us(t0) > timeout_us) return false;
     }
     return true;
@@ -464,6 +532,7 @@ static void flash_clear_errors(void)
 {
     FLASH_CCR = FLASH_SR_ERRS | (1UL << 16); /* errors + EOP */
 }
+static bool page_blank(uint32_t page_offset);
 static bool flash_erase_page(uint32_t offset)
 {
     /* 64K layout lives in bank1 pages 0..7 (no bank swap;
@@ -473,14 +542,18 @@ static bool flash_erase_page(uint32_t offset)
     flash_clear_errors();
     if (!flash_unlock()) return false;
     uint32_t pnb = offset / PAGE_SIZE;
+    /* Clear every other op bit first: PER with PG/BER/
+     * MER also set raises PGSERR and cancels both
+     * operations (RM0522 6.3.6). */
     FLASH_CR = (FLASH_CR & ~((0x7FUL << 6) | FLASH_CR_BKSEL |
-                             (1UL << 29)))
+                             (1UL << 29) | FLASH_CR_OPS))
              | (pnb << 6) | FLASH_CR_PER;
     FLASH_CR |= FLASH_CR_STRT;
     bool ok = flash_wait_idle(500000UL);
     FLASH_CR &= ~FLASH_CR_PER;
     if ((FLASH_SR & FLASH_SR_ERRS) != 0UL) ok = false;
     flash_clear_errors();
+    if (ok) ok = page_blank(offset);
     return ok;
 }
 static bool flash_program_128(uint32_t addr, const uint8_t *data16)
@@ -488,7 +561,7 @@ static bool flash_program_128(uint32_t addr, const uint8_t *data16)
     if (!flash_wait_idle(100000UL)) return false;
     flash_clear_errors();
     if (!flash_unlock()) return false;
-    FLASH_CR |= FLASH_CR_PG;
+    FLASH_CR = (FLASH_CR & ~FLASH_CR_OPS) | FLASH_CR_PG;
     volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)addr;
     const uint32_t *src = (const uint32_t *)(const void *)data16;
     /* 128-bit unit: four word writes fill the write buffer */
@@ -500,6 +573,10 @@ static bool flash_program_128(uint32_t addr, const uint8_t *data16)
     FLASH_CR &= ~FLASH_CR_PG;
     if ((FLASH_SR & FLASH_SR_ERRS) != 0UL) ok = false;
     flash_clear_errors();
+    if (ok) {
+        ok = bl_memcmp((const void *)(uintptr_t)addr,
+                       data16, 16UL) == 0;
+    }
     return ok;
 }
 static bool page_blank(uint32_t page_offset)
@@ -511,8 +588,11 @@ static bool page_blank(uint32_t page_offset)
     }
     return true;
 }
+static uint32_t save_flash_bad_reason = 4UL;
 /* Idempotent write (fix 5): identical data ACKs at once,
- * blank page skips erase, erase only at page start. */
+ * blank page skips erase, erase only at page start.
+ * Failure reason for BAD blink: 4 erase, 6 program,
+ * 7 final verify (v0.8 split). */
 static bool save_flash(const uint8_t *data, uint32_t len,
                        uint32_t offset)
 {
@@ -536,6 +616,7 @@ static bool save_flash(const uint8_t *data, uint32_t len,
 
     led_set(true);
     bool ok = true;
+    save_flash_bad_reason = 4UL;
     if ((offset % PAGE_SIZE) == 0UL && !page_blank(offset)) {
         ok = flash_erase_page(offset);
     }
@@ -556,13 +637,17 @@ static bool save_flash(const uint8_t *data, uint32_t len,
         }
         if (!all_ff &&
             bl_memcmp(target + done, buf, sizeof(buf)) != 0) {
+            save_flash_bad_reason = 6UL;
             ok = flash_program_128(FLASH_BASE + offset + done, buf);
         }
         done += chunk;
     }
     __asm volatile ("dsb" ::: "memory");
     __asm volatile ("isb" ::: "memory");
-    if (ok) ok = (bl_memcmp(target, data, len) == 0);
+    if (ok && bl_memcmp(target, data, len) != 0) {
+        save_flash_bad_reason = 7UL;
+        ok = false;
+    }
     led_epoch_cycles = now_cycles();
     return ok;
 }
@@ -700,7 +785,7 @@ static void decode(void)
             send_ack();
             led_event(true, 500UL);   /* write OK */
         } else {
-            send_bad(4UL);
+            send_bad(save_flash_bad_reason);
         }
         return;
     }
@@ -749,12 +834,24 @@ static void decode(void)
             !writable(cur_address - FLASH_BASE, 1UL)) {
             send_bad(3UL); return;
         }
-        /* v0.6: no-op ACK, as in proven v0.2/v0.3.
-         * Real page erase here (v0.4) is a DeviceWrite
-         * suspect: erase time vs the FC ACK window is
-         * unmeasured. save_flash erases at page start
-         * with blank-skip + identical-data fast ACK. */
-        send_ack();
+        /* v0.8: real erase again, but WITHOUT the v0.4
+         * idle-drain (the drain was the InitFlash
+         * suspect; erase itself was never isolated).
+         * Configurator DevicePageErase then absorbs the
+         * page erase outside the ~40 ms PROG ACK
+         * window; blank page ACKs at once, so an FC
+         * erase retry after a late ACK is idempotent.
+         * save_flash page-start erase remains fallback. */
+        {
+            uint32_t off = cur_address - FLASH_BASE;
+            uint32_t page = off & ~(PAGE_SIZE - 1UL);
+            if (page_blank(page) || flash_erase_page(page)) {
+                send_ack();
+                led_event(true, 500UL);
+            } else {
+                send_bad(4UL);
+            }
+        }
         return;
     case CMD_READ_FLASH: {
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
@@ -1001,6 +1098,16 @@ int main(void)
     GPIO_MODER = (GPIO_MODER & ~(3UL << (LED_PIN * 2UL)))
                | (1UL << (LED_PIN * 2UL));
     sig_input();
+
+    /* FLASH_ACR for reset 48 MHz (RM0522 Table 20,
+     * 34-68 MHz row): LATENCY 1 WS, WRHIGHFREQ 0.
+     * Reset value 0x27 is LATENCY 7 + WRHIGHFREQ 2
+     * (136-144 MHz row); too-lax WRHIGHFREQ stretches
+     * program/erase timing (v0.8 suspect for the
+     * DeviceWrite 1% stall). No flash operation is
+     * ongoing at startup, so ACR may be written. */
+    FLASH_ACR = (FLASH_ACR & ~((3UL << 4) | 0xFUL)) | 1UL;
+    (void)FLASH_ACR;
 
     led_epoch_cycles = now_cycles();
     for (;;) {

@@ -76,3 +76,13 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   慢閃計數表原因（2 CRC/3 範圍/4 寫入失敗/5 未知）、
   read 雙閃、等待每秒雙短閃。clang+lld 通過，
   未上板。
+- 2026-12-26：Bootloader v0.7 上板仍卡 cmd_DeviceWrite
+  1%、LED 比 idle 快、拔 FC 更快。v0.8：FLASH_ACR
+  開機設 48 MHz 正確值（LATENCY 1 WS + WRHIGHFREQ 0，
+  reset 值 0x27 是 136–144 MHz 列、拉長 program/erase
+  嫌疑）；ERASE_FLASH 真 erase 無 drain，erase 移到
+  DevicePageErase 步驟；flash 序列照 RM0522（等
+  BSY+DBNE+WBNE、清 op bit、erase/program 後驗證）；
+  BAD 計數分 4 erase/6 program/7 verify 且 latch 不
+  被 retry/噪聲重啟；LED 節流。等待每秒三短閃。
+  clang+lld 通過，未上板。

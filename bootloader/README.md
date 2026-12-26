@@ -164,3 +164,33 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   慢閃次數回報（2/3/4/5），極快閃不停才是 fault。
   clang -Werror + lld link 通過，未 arm-gcc build、
   未上板。
+
+- v0.8（2026-12-26，v0.7 上板：仍卡 cmd_DeviceWrite 1%、
+  LED 比 idle 快、拔 FC 更快）：判讀兩嫌疑。(1) FLASH_ACR
+  reset 值 0x27 = LATENCY 7 WS + WRHIGHFREQ 2（RM0522
+  Table 20 的 136–144 MHz 列），48 MHz 正確值是 1 WS +
+  WRHIGHFREQ 0（34–68 MHz 列）；太鬆的 WRHIGHFREQ 拉長
+  每次 program/erase，erase+256 B 寫入可能每輪都爆
+  FC 約 40 ms ACK 窗口。開機設定 ACR 為 48 MHz 值。
+  ERASE_FLASH 改回真 erase（blank 跳過、無 idle-drain——
+  drain 才是 v0.4 InitFlash 嫌疑），page erase 在
+  DevicePageErase 步驟吸收、不佔 PROG 窗口，FC retry
+  撞 blank page 立即 ACK。Flash 序列照 RM0522
+  §6.3.5/§6.3.6：等 BSY+DBNE+WBNE、清 error flag、
+  unlock、設定前清其他 op bit（PG/PER/BER/MER/FW 同時
+  設定會 PGSERR 取消操作）、erase 後驗 blank、每
+  128-bit unit 驗證。BAD 慢閃計數分寫入失敗原因：
+  4=erase、6=program、7=verify（2=CRC、3=範圍、
+  5=未知不變）。(2) LED 比 idle 快 = BAD 事件被 FC
+  retry（拔 FC 後是浮空線噪聲）不斷重觸發重啟，計數
+  讀不出來。BAD 改 latch：事件進行中不重啟，第一個
+  原因以固定 200/200 ms 播完。led_set 只在變化時寫
+  BSRR、led_update 節流 1 ms，RX 等待迴圈不再 hammer
+  GPIO/除法。等待燈改每秒三短閃作 v0.8 標記，版本
+  字串 V0.8、EEPROM byte 2 = 8。判讀：ST-LINK 燒
+  bootloader.hex（每秒三短閃 = v0.8），configurator
+  刷 app.hex 應過 1% 連續跑；若仍卡，數 BAD 慢閃
+  次數（4/6/7 分 erase/program/verify），拔 FC 後
+  閃爍不應再加速。clang -Werror + lld link 通過
+  （.text 0x1393、.file_name 0x0800DFE0），未
+  arm-none-eabi-gcc build、未上板。
