@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.2 bench bring-up
+/* AM32 app firmware, STM32C5 v0.3 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -133,7 +133,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.2";
+static const char app_version[] = "AM32_STM32C5_APP_V0.3";
 
 /* ---- settings page: presence check only in v0.2 -------- */
 static bool settings_present(void)
@@ -170,7 +170,6 @@ static bool dshot_capture(void)
     uint32_t rise[16];
     const uint32_t gap_cycles = 8UL * CYCLES_PER_US;
     const uint32_t timeout_cycles = 3000UL * CYCLES_PER_US;
-    const uint32_t bit_timeout = 20UL * CYCLES_PER_US;
     uint32_t t_start = now_cycles();
     uint32_t low_since = t_start;
     bool gap_seen = false;
@@ -189,23 +188,39 @@ static bool dshot_capture(void)
         }
     }
 
-    /* Phase 2: measure 16 high pulses. */
-    for (int i = 0; i < 16; i++) {
-        if (i > 0) {
-            uint32_t t0 = now_cycles();
-            while (!sig_read()) {
-                if (now_cycles() - t0 > bit_timeout)
-                    return false;
+    /* Phase 2: record 32 edges in one tight loop.
+     * v0.2 nested while loops re-read CYCCNT and checked
+     * a timeout on every poll; at DShot600 the low gap
+     * between bits is ~0.42 us (20 cycles) and polls
+     * missed it, merging bits -- throttle arrived but
+     * unstable (KKo bench 2026-12-26). Here the loop
+     * only reads IDR and stores CYCCNT on change;
+     * timeout is a poll counter, not a clock read. */
+    {
+        volatile uint32_t *idr =
+            (volatile uint32_t *)(GPIOA_BASE + 0x10UL);
+        uint32_t edges[32];
+        int n = 0;
+        uint32_t prev = *idr & (1UL << SIG_PIN);
+        /* frame start edge already seen: record it */
+        edges[n++] = now_cycles();
+        uint32_t polls = 0;
+        while (n < 32) {
+            uint32_t cur = *idr & (1UL << SIG_PIN);
+            if (cur != prev) {
+                edges[n++] = DWT_CYCCNT;
+                prev = cur;
+                polls = 0;
+            } else if (++polls > 20000UL) {
+                return false;   /* ~ >20 us stuck */
             }
         }
-        rise[i] = now_cycles();
-        last_edge_cycles = rise[i];
-        have_edge = true;
-        uint32_t t0 = rise[i];
-        while (sig_read()) {
-            if (now_cycles() - t0 > bit_timeout) return false;
+        for (int i = 0; i < 16; i++) {
+            rise[i] = edges[i * 2];
+            high[i] = edges[i * 2 + 1] - edges[i * 2];
         }
-        high[i] = now_cycles() - rise[i];
+        last_edge_cycles = edges[31];
+        have_edge = true;
     }
     uint32_t period = (rise[15] - rise[0]) / 15UL;
     if (period < 60UL || period > 400UL) return false;
@@ -323,8 +338,17 @@ int main(void)
     /* App-entered marker: 1.5 s solid / 0.5 s dark.
      * Absent = still in bootloader (its waiting blink is
      * 100 ms per second, bright shorter than dark). */
-    led_set(true);  delay_us(1500000UL);
-    led_set(false); delay_us(500000UL);
+    /* v0.3: repeat 3x. v0.2 single 1.5 s marker was
+     * not seen on bench although throttle later
+     * arrived, proving the app WAS entered -- the
+     * single marker was simply missed during the
+     * configurator jump. 3x 1 s on / 0.3 s off is
+     * hard to miss and distinct from every
+     * bootloader pattern. */
+    for (int i = 0; i < 3; i++) {
+        led_set(true);  delay_us(1000000UL);
+        led_set(false); delay_us(300000UL);
+    }
 
     if (!settings_present()) {
         for (int i = 0; i < 3; i++) {
