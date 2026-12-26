@@ -68,3 +68,11 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   回覆取消 700 µs idle-drain（兩者為 v0.4 新增嫌疑，
   假設未證實）；v0.5 InitFlash/斷線修正保留。
   等待燈每秒亮 100 ms。clang+lld 通過，未上板。
+- 2026-12-26：Bootloader v0.6 上板仍卡 cmd_DeviceWrite、
+  LED 快閃（fault/read/BAD 重複觸發分不出）。v0.7：
+  串流命令解析（SET_BUFFER+payload 黏成一 burst 的
+  嫌疑修正）、payload partial 續收、save_flash 非
+  16 對齊合併；燈號分工 fault 40/40 極快閃、BAD
+  慢閃計數表原因（2 CRC/3 範圍/4 寫入失敗/5 未知）、
+  read 雙閃、等待每秒雙短閃。clang+lld 通過，
+  未上板。

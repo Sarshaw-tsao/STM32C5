@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.6 devicewrite fix
+/* AM32 bootloader, STM32C5 v0.7 devicewrite streaming fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -95,6 +95,27 @@
  *     which already wrote successfully in v0.2.
  *     PROG/ERASE replies are immediate, no drain.
  *     v0.5 InitFlash/disconnect fixes retained.
+ *   - v0.7 (2026-12-26, v0.6 bench: still stuck at
+ *     cmd_DeviceWrite, LED fast-blinking): fast blink
+ *     was ambiguous -- fault, read-OK and repeated BAD
+ *     triple-blink all looked alike. Most likely it was
+ *     repeated BAD: SET_BUFFER has no ACK, so the FC
+ *     sends the payload immediately after it; if the
+ *     gap is under the 5-bit burst-end threshold the
+ *     two merge into one long burst, which decode()
+ *     treated as garbage (silence + BAD blink) and the
+ *     FC retry looped forever. Read worked because
+ *     every read step waits for an ACK, so gaps exist.
+ *     Fix: streaming command parser -- a known command
+ *     decodes the moment its expected length arrives,
+ *     no burst gap needed; payload may also arrive in
+ *     pieces (partial payload kept across gaps, 200 ms
+ *     expiry). LED patterns now fully separated (see
+ *     LED section): fault 40/40 forever, BAD = slow
+ *     blink count by reason, read OK = double blink.
+ *     save_flash also accepts non-16-aligned offsets
+ *     (merged into the surrounding 128-bit units)
+ *     instead of rejecting them.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -125,7 +146,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 6U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 7U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -210,22 +231,29 @@ static void delay_us(uint32_t us)
 /* ---- LED: one meaning per pattern ------------------------------ */
 /* Polarity assumed active-high (Nucleo convention; the
  * 2026-12-26 bench report confirmed ~1 Hz but not duty).
- * Patterns stay distinguishable if inverted.
- *   waiting (no session): single 100 ms blink per second
- *                         (v0.6 marker; v0.5 150 ms, v0.4 200 ms)
+ * Patterns stay distinguishable if inverted. v0.7 split
+ * the old ambiguous fast blink (fault vs read-OK vs
+ * repeated BAD all looked alike on the bench):
+ *   waiting (no session): two 60 ms blinks per second
+ *                         (v0.7 marker; v0.6 single 100 ms)
  *   session active:       500 ms on / 500 ms off
- *   read OK:              100/100 ms for 1 s, then session
+ *   read OK:              double blink 150/150 ms x2
  *   write OK:             solid on 500 ms, then session
- *   bad command/CRC:      triple blink, then back
  *   flash write:          solid on during PROG
- *   fault:                fast 100/100 ms forever
- * Read/write OK patterns are non-blocking (checked in
- * led_update during RX idle) so they never eat a burst. */
+ *   bad command/CRC:      slow blink count by reason,
+ *                         200 ms on / 200 ms off:
+ *                         2 = CRC, 3 = address/range,
+ *                         4 = save_flash failed,
+ *                         5 = unknown/long burst
+ *   fault:                40/40 ms forever (much faster
+ *                         than anything else)
+ * Events are non-blocking (checked in led_update during
+ * RX idle) so they never eat a burst. */
 static bool led_session;
 static uint32_t led_epoch_cycles;
 static uint32_t led_event_start_cycles;
 static uint32_t led_event_ms;      /* 0 = no event */
-static uint32_t led_event_kind;    /* 1 solid, 2 fast, 3 bad x3 */
+static uint32_t led_event_kind;    /* 1 solid, 2 read x2, 3 bad */
 static void led_set(bool on)
 {
     GPIO_BSRR = on ? (1UL << LED_PIN) : (1UL << (LED_PIN + 16UL));
@@ -238,9 +266,9 @@ static void led_update(void)
             if (led_event_kind == 1UL) {
                 led_set(true);
             } else if (led_event_kind == 3UL) {
-                led_set((e / 80UL) % 2UL == 0UL);
+                led_set((e / 200UL) % 2UL == 0UL);
             } else {
-                led_set((e / 100UL) % 2UL == 0UL);
+                led_set((e / 150UL) % 2UL == 0UL);
             }
             return;
         }
@@ -252,7 +280,7 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 100UL;
+        on = t < 60UL || (t >= 180UL && t < 240UL);
     }
     led_set(on);
 }
@@ -263,13 +291,14 @@ static void led_event(bool solid, uint32_t ms)
     led_event_start_cycles = now_cycles();
     led_set(true);
 }
-/* Non-blocking (v0.4): the old blocking 480 ms triple
- * blink deafened RX while the FC retried, turning one
- * late ACK into a stuck-at-1% loop. */
-static void led_bad_blink(void)
+/* Non-blocking slow blink count = rejection reason.
+ * (v0.4 lesson: a blocking blink deafens RX while the
+ * FC retries, turning one late ACK into a stuck loop;
+ * v0.7 lesson: it must also not look like fault.) */
+static void led_bad_blink(uint32_t count)
 {
     led_event_kind = 3UL;
-    led_event_ms = 480UL;
+    led_event_ms = count * 400UL;
     led_event_start_cycles = now_cycles();
     led_set(true);
 }
@@ -283,8 +312,8 @@ static void fault_blink(void)
     DEMCR |= (1UL << 24);
     DWT_CTRL |= 1UL;
     for (;;) {
-        led_set(true);  delay_us(100000UL);
-        led_set(false); delay_us(100000UL);
+        led_set(true);  delay_us(40000UL);
+        led_set(false); delay_us(40000UL);
     }
 }
 void HardFault_Handler(void)  { fault_blink(); }
@@ -336,7 +365,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.6";
+    "AM32_STM32C5_BOOTLOADER_V0.7";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -487,7 +516,18 @@ static bool page_blank(uint32_t page_offset)
 static bool save_flash(const uint8_t *data, uint32_t len,
                        uint32_t offset)
 {
-    if (len == 0UL || (offset % 16UL) != 0UL) return false;
+    if (len == 0UL || len > 256UL) return false;
+    /* Non-16-aligned offsets merge into the surrounding
+     * 128-bit units instead of being rejected (v0.7). */
+    static uint8_t merged[288];
+    uint32_t a0 = offset & ~15UL;
+    uint32_t a1 = (offset + len + 15UL) & ~15UL;
+    memcpy(merged, (const void *)(uintptr_t)(FLASH_BASE + a0),
+           a1 - a0);
+    memcpy(merged + (offset - a0), data, len);
+    data = merged;
+    len = a1 - a0;
+    offset = a0;
     const uint8_t *target =
         (const uint8_t *)(uintptr_t)(FLASH_BASE + offset);
     __asm volatile ("dsb" ::: "memory");
@@ -551,8 +591,13 @@ static bool cur_is_devinfo;
 static uint32_t continue_address;
 
 static void send_ack(void)     { tx_one(0x30U); }
-static void send_bad(void)     { tx_one(0xC1U); led_bad_blink(); }
-static void send_bad_crc(void) { tx_one(0xC2U); led_bad_blink(); }
+/* reason = BAD blink count: 3 range, 4 save fail, 5 unknown */
+static void send_bad(uint32_t reason)
+{
+    tx_one(0xC1U);
+    led_bad_blink(reason);
+}
+static void send_bad_crc(void) { tx_one(0xC2U); led_bad_blink(2UL); }
 static void send_device_info(void)
 {
     /* length byte in devinfo is informational; send the
@@ -575,7 +620,7 @@ static void jump_to_app(void)
     if (sp < 0x20000000UL || sp > 0x20010000UL ||
         pc < FLASH_BASE + APP_OFFSET ||
         pc >= FLASH_BASE + LAYOUT_END || (pc & 1UL) == 0UL) {
-        send_bad();
+        send_bad(3UL);
         return;
     }
     sig_input();
@@ -614,7 +659,7 @@ static void decode(void)
                 return;
             }
         }
-        if (initialized) led_bad_blink();
+        if (initialized) led_bad_blink(5UL);
         return;
     }
 
@@ -638,7 +683,7 @@ static void decode(void)
         }
         if (!initialized || cur_is_devinfo ||
             !writable(cur_address - FLASH_BASE, payload_size)) {
-            send_bad(); return;
+            send_bad(3UL); return;
         }
         if (cur_address == FLASH_BASE + EEPROM_OFFSET &&
             payload_size > 2UL) {
@@ -655,7 +700,7 @@ static void decode(void)
             send_ack();
             led_event(true, 500UL);   /* write OK */
         } else {
-            send_bad();
+            send_bad(4UL);
         }
         return;
     }
@@ -675,7 +720,7 @@ static void decode(void)
             cur_address = (uint32_t)(uintptr_t)&devinfo;
             cur_is_devinfo = true;
         } else if (addr < 1024UL) {
-            send_bad(); return;
+            send_bad(3UL); return;
         } else {
             cur_address = FLASH_BASE + addr; /* ADDRESS_SHIFT 0 */
         }
@@ -687,7 +732,7 @@ static void decode(void)
             send_bad_crc(); return;
         }
         payload_size = (rx_buf[2] == 1U) ? 256UL : rx_buf[3];
-        if (payload_size == 0UL) { send_bad(); return; }
+        if (payload_size == 0UL) { send_bad(3UL); return; }
         incoming_payload = true;
         return; /* no ACK, upstream invariant */
     case CMD_KEEP_ALIVE:
@@ -702,7 +747,7 @@ static void decode(void)
         }
         if (!initialized || cur_is_devinfo ||
             !writable(cur_address - FLASH_BASE, 1UL)) {
-            send_bad(); return;
+            send_bad(3UL); return;
         }
         /* v0.6: no-op ACK, as in proven v0.2/v0.3.
          * Real page erase here (v0.4) is a DeviceWrite
@@ -715,12 +760,12 @@ static void decode(void)
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {
             send_bad_crc(); return;
         }
-        if (cur_address == 0UL) { send_bad(); return; }
+        if (cur_address == 0UL) { send_bad(3UL); return; }
         uint32_t out_len = rx_buf[1] ? rx_buf[1] : 256UL;
         if (!cur_is_devinfo &&
             (cur_address < FLASH_BASE ||
              cur_address + out_len > FLASH_BASE + LAYOUT_END)) {
-            send_bad(); return;
+            send_bad(3UL); return;
         }
         static uint8_t out[259];
         memcpy(out, (const void *)(uintptr_t)cur_address, out_len);
@@ -729,14 +774,14 @@ static void decode(void)
         out[out_len + 1] = (uint8_t)(crc >> 8);
         out[out_len + 2] = 0x30U;
         tx_string(out, out_len + 3UL);
-        led_event(false, 1000UL);     /* read OK */
+        led_event(false, 600UL);      /* read OK x2 */
         continue_address = cur_address + out_len;
         cur_address = 0UL;
         cur_is_devinfo = false;
         return;
     }
     default:
-        send_bad();
+        send_bad(5UL);
         return;
     }
 }
@@ -801,14 +846,55 @@ static enum rx_result rx_one(bool mid_message)
     return RX_OK;
 }
 
+/* Expected total length of a known command, 0 = unknown.
+ * Streaming decode (v0.7): SET_BUFFER has no ACK and the
+ * FC sends the payload right behind it, so command and
+ * payload can arrive as one continuous burst with no
+ * 5-bit gap. Decoding only on burst gap merged them
+ * into a long "garbage" burst and DeviceWrite looped
+ * on FC retries (hypothesis matching the v0.6 bench:
+ * read OK, write stuck, repeated BAD blink). */
+static uint32_t cmd_expected_len(uint8_t cmd)
+{
+    switch (cmd) {
+    case CMD_RUN:
+    case CMD_PROG_FLASH:
+    case CMD_ERASE_FLASH:
+    case CMD_READ_FLASH:
+    case CMD_KEEP_ALIVE:
+        return 4UL;
+    case CMD_SET_BUFFER:
+    case CMD_SET_ADDRESS:
+        return 6UL;
+    default:
+        return 0UL;
+    }
+}
+
+static uint32_t payload_partial;      /* bytes kept across gaps */
+static uint32_t payload_partial_cycles;
+
 static void receive_burst(void)
 {
     rx_count = 0;
     uint32_t framing_failures = 0;
-    uint32_t want = incoming_payload ? payload_size + 2UL
-                                     : sizeof(rx_buf);
-    while (rx_count < want) {
-        enum rx_result r = rx_one(rx_count > 0UL);
+    uint32_t resumed = 0UL;
+    if (incoming_payload && payload_partial > 0UL) {
+        if (elapsed_us(payload_partial_cycles) > 200000UL) {
+            /* stale partial payload: drop it, resync */
+            incoming_payload = false;
+            payload_partial = 0UL;
+            led_bad_blink(2UL);
+        } else {
+            rx_count = payload_partial;
+            resumed = rx_count;
+        }
+    }
+    for (;;) {
+        uint32_t want = incoming_payload ? payload_size + 2UL
+                                         : sizeof(rx_buf);
+        if (rx_count >= want) break;
+        enum rx_result r = rx_one(rx_count > 0UL || incoming_payload);
         if (r == RX_GAP) break;
         if (r == RX_FRAMING) {
             if (++framing_failures <= 32UL) continue;
@@ -822,13 +908,53 @@ static void receive_burst(void)
             rx_buf[rx_count - 8UL] == 66U &&
             rx_buf[rx_count - 1UL] == 0x7DU) {
             prev_start_valid = false;
+            rx_count = 0UL;
             send_device_info();
+            return;
+        }
+        /* streaming command decode (v0.7) */
+        if (initialized && !incoming_payload && rx_count >= 1UL) {
+            uint32_t exp = cmd_expected_len(rx_buf[0]);
+            if (exp != 0UL && rx_count >= exp) {
+                decode();
+                rx_count = 0UL;
+                framing_failures = 0;
+                /* SET_BUFFER just armed incoming_payload:
+                 * keep receiving the payload that follows
+                 * in the same burst. Other commands: the
+                 * FC waits for our ACK, so return. */
+                if (!incoming_payload) {
+                    prev_start_valid = false;
+                    return;
+                }
+            }
+        }
+        if (incoming_payload && rx_count >= payload_size + 2UL) {
+            decode();
+            payload_partial = 0UL;
+            prev_start_valid = false;
             return;
         }
     }
     prev_start_valid = false;   /* never calibrate across bursts */
-    if (rx_count > 0UL) decode();
-    else if (incoming_payload) incoming_payload = false;
+    if (incoming_payload) {
+        if (rx_count >= payload_size + 2UL) {
+            decode();
+            payload_partial = 0UL;
+        } else if (rx_count > 0UL) {
+            /* payload split by a gap: keep the partial
+             * bytes and resume on the next burst instead
+             * of failing CRC on a truncated payload. */
+            if (rx_count > resumed) {
+                payload_partial_cycles = now_cycles();
+            }
+            payload_partial = rx_count;
+        } else {
+            payload_partial = 0UL;
+        }
+    } else if (rx_count > 0UL) {
+        decode();
+    }
 }
 
 /* ---- startup --------------------------------------------------- */

@@ -141,3 +141,26 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   若仍卡，回報卡在幾 %、LED 是恆亮、三閃還是
   session 500/500。clang -Werror + lld link 通過，
   未 arm-gcc build、未上板。
+
+- v0.7（2026-12-26，v0.6 上板：仍卡 cmd_DeviceWrite、
+  LED 快閃）：快閃判讀含糊——fault、read 成功、BAD
+  三閃被 retry 連續觸發都長一樣。判讀最可能是重複
+  BAD：SET_BUFFER 無 ACK，FC 緊接送 payload，間隔
+  若小於 5-bit burst 結束門檻，兩者黏成一個長 burst
+  被當垃圾沉默，FC retry 無限迴圈（read 每步都等
+  ACK、有間隔，所以 read 正常）。修正：串流命令
+  解析，命令長度到齊立即 decode 不等 gap；payload
+  被 gap 切開也保留 partial 續收（200 ms 過期）。
+  save_flash 接受非 16 對齊 offset（合併進周圍
+  128-bit unit）。燈號全面分工：fault 40/40 ms
+  極快閃不停；BAD 慢閃計數表原因（2=CRC、
+  3=位址/範圍、4=save_flash 失敗、5=未知/長
+  burst），200 ms 亮滅；read 成功雙閃 150 ms×2；
+  write 成功恆亮 500 ms；寫入中恆亮；等待改每秒
+  雙短閃 60 ms 作 v0.7 標記，版本字串 V0.7、
+  EEPROM byte 2 = 7。判讀：ST-LINK 燒
+  bootloader.hex（每秒雙短閃 = v0.7），configurator
+  刷 app.hex 應過 cmd_DeviceWrite；若仍卡，數 BAD
+  慢閃次數回報（2/3/4/5），極快閃不停才是 fault。
+  clang -Werror + lld link 通過，未 arm-gcc build、
+  未上板。
