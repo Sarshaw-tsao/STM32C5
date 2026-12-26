@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.14 bench bring-up
+/* AM32 app firmware, STM32C5 v0.15 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -158,7 +158,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.14";
+static const char app_version[] = "AM32_STM32C5_APP_V0.15";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -203,7 +203,6 @@ static bool settings_present(void)
  * 1 DShot, 2 PWM, 3 OneShot125, 4 OneShot42,
  * 5 Multishot), dbg_pulse_us, dbg_throttle_permille,
  * dbg_frame_count, dbg_fail_count, dbg_last_edges. */
-static uint16_t throttle_permille;  /* 0..1000 */
 static volatile bool last_telemetry_req;
 static volatile bool last_bidir_crc;
 static uint32_t last_frame_cycles;
@@ -216,7 +215,9 @@ static volatile uint32_t dbg_throttle_permille;
 static volatile uint32_t dbg_frame_count;
 static volatile uint32_t dbg_fail_count;
 static volatile uint32_t dbg_last_edges;
-static uint32_t blip_until_cycles;
+static uint32_t signal_pwm_us;
+static volatile uint32_t dbg_pwm_us;
+static volatile uint32_t dbg_led_hz;
 
 static uint16_t clamp_permille(int32_t v)
 {
@@ -224,16 +225,14 @@ static uint16_t clamp_permille(int32_t v)
     if (v > 1000) return 1000U;
     return (uint16_t)v;
 }
-static bool decode_success(uint32_t mode, uint16_t permille)
+static bool decode_success(uint32_t mode, uint16_t permille, uint32_t pwm_us)
 {
     dbg_mode = mode;
-    throttle_permille = permille;
+    signal_pwm_us = pwm_us;
+    dbg_pwm_us = pwm_us;
     dbg_throttle_permille = permille;
     dbg_frame_count++;
     last_frame_cycles = now_cycles();
-    if ((dbg_frame_count & 8191UL) == 0UL)
-        blip_until_cycles = last_frame_cycles
-                          + 50000UL * CYCLES_PER_US;
     have_frame = true;
     return true;
 }
@@ -288,14 +287,19 @@ static void decode_pwm_pulse(uint32_t rise, uint32_t fall)
     dbg_pulse_us = us;
     dbg_last_edges = 2UL;
     if (us >= 800UL && us <= 2200UL)
-        decode_success(2UL, clamp_permille((int32_t)us - 1000));
+        decode_success(2UL, clamp_permille((int32_t)us - 1000), us);
     else if (us >= 100UL && us <= 280UL)
-        decode_success(3UL, clamp_permille(((int32_t)us - 125) * 8));
+        decode_success(3UL, clamp_permille(((int32_t)us - 125) * 8),
+                       1000UL + (uint32_t)clamp_permille(((int32_t)us - 125) * 8));
     else if (us >= 35UL && us <= 95UL)
         decode_success(4UL, clamp_permille(
+            ((int32_t)us - 42) * 1000 / 42),
+            1000UL + (uint32_t)clamp_permille(
             ((int32_t)us - 42) * 1000 / 42));
     else if (us >= 4UL && us <= 30UL)
         decode_success(5UL, clamp_permille(
+            ((int32_t)us - 5) * 1000 / 20),
+            1000UL + (uint32_t)clamp_permille(
             ((int32_t)us - 5) * 1000 / 20));
     else
         dbg_fail_count++;
@@ -359,7 +363,7 @@ static bool decode_dshot_at(int start)
         clamp_permille((int32_t)(throttle - 48U) * 1000 / 1999);
     dbg_align_start = (uint32_t)start;
     dbg_last_edges = 32UL;
-    return decode_success(1UL, permille);
+    return decode_success(1UL, permille, 1000UL + permille);
 }
 
 static void decode_burst(int n)
@@ -615,29 +619,27 @@ static void led_update(void)
     ms_accum += delta_ms;
     last_ms_cycles += delta_ms * 1000UL * CYCLES_PER_US;
     uint32_t ms = ms_accum;
-    /* Frame-count blip only at throttle 0: at high
-     * throttle it just dimmed the proportional blink
-     * (v0.12 bench video, DShot 2000). */
-    if (throttle_permille == 0U &&
-        (int32_t)(blip_until_cycles - now_cycles()) > 0) {
-        led_set(false);     /* frame-count blip, 50 ms */
-        return;
-    }
-    if (fresh_frame && throttle_permille > 0U) {
-        /* v0.14 human-countable: blink COUNT per 3 s
-         * group = 1 + permille/200 (1..6 blinks,
-         * 250 ms on/off). v0.13 duty-cycle was still
-         * not readable by eye on bench (KKo). Count
-         * the blinks: 1=just above 0, 3=~half,
-         * 6=full (DShot 2000). */
-        uint32_t count = 1UL + (uint32_t)throttle_permille / 200UL;
-        if (count > 6UL) count = 6UL;
-        uint32_t t = ms % 3000UL;
-        led_set(t < count * 500UL && (t % 500UL) < 250UL);
-    } else if (fresh_frame && dbg_mode == 1UL) {
-        led_set(true);          /* DShot, throttle 0 */
-    } else if (fresh_frame) {
-        led_set(blink_group(ms, 2UL)); /* PWM, value 0 */
+    if (fresh_frame) {
+        /* v0.15 (KKo 2026-12-26): LED blink frequency
+         * follows the PWM value directly --
+         *   <=1000: 1 Hz    1100: 2 Hz    1300: 3 Hz
+         *   1500: 4 Hz      1700: 5 Hz    1900: 6 Hz
+         *   2100: 7 Hz
+         * Bands: <1100 = 1 Hz, then +1 Hz per +200
+         * from 1100, capped 7 Hz at >=2100. DShot maps
+         * throttle to PWM-equivalent 1000..2000
+         * (1000+permille); standard PWM uses its real
+         * pulse width, so 2100 is reachable there.
+         * 50% duty square wave, half period 500/hz ms. */
+        uint32_t hz;
+        if (signal_pwm_us < 1100UL) hz = 1UL;
+        else {
+            hz = 2UL + (signal_pwm_us - 1100UL) / 200UL;
+            if (hz > 7UL) hz = 7UL;
+        }
+        dbg_led_hz = hz;
+        uint32_t half_ms = 500UL / hz;
+        led_set((ms % (2UL * half_ms)) < half_ms);
     } else if (fresh_edge) {
         led_set((ms % 200UL) < 100UL); /* fail: continuous 100/100 */
     } else {
@@ -739,10 +741,10 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.14 marker: 30 ms on/off x14. */
-    for (int i = 0; i < 14; i++) {
-        led_set(true);  delay_us(30000UL);
-        led_set(false); delay_us(30000UL);
+    /* v0.15 marker: 25 ms on/off x15. */
+    for (int i = 0; i < 15; i++) {
+        led_set(true);  delay_us(25000UL);
+        led_set(false); delay_us(25000UL);
     }
 
     if (!settings_present()) {

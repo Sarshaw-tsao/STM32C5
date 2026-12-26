@@ -121,3 +121,4 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   phaseouts/comparator/ADC/DMA/telemetry 安全 stub，
   不可轉馬達、勿接動力）。Mcu/c5 clang -Werror + lld
   link 通過；完整上游 build 與上板未驗證。
+- 2026-12-26：App v0.15 依 KKo 指示 LED 閃爍頻率依 PWM 值（1000 以下 1Hz、1100 2Hz、1300 3Hz、1500 4Hz、1700 5Hz、1900 6Hz、2100 7Hz；DShot 用 PWM 等效 1000+permille），取代 v0.14 次數編碼，開機 25ms×15。clang+lld 通過，未上板。
