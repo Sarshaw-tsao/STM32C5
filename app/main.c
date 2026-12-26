@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.10 bench bring-up
+/* AM32 app firmware, STM32C5 v0.11 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -66,6 +66,26 @@
 #define GPIO_IDR     (*(volatile uint32_t *)(GPIOA_BASE + 0x10UL))
 #define GPIO_BSRR    (*(volatile uint32_t *)(GPIOA_BASE + 0x18UL))
 
+#define GPIO_AFRH    (*(volatile uint32_t *)(GPIOA_BASE + 0x24UL))
+/* TIM2 input capture (RM0522 Table 3: TIM2 base
+ * 0x40000000; Table 327 register offsets; RCC_APB1LENR
+ * offset 0x09C bit 0 TIM2EN, RCC base 0x44020C00 from
+ * AHB2ENR 0x44020C8C - 0x08C). Timers are clocked by
+ * HCLK (RM0522 RCC note), so CNT ticks at 48 MHz,
+ * same scale as DWT CYCCNT. */
+#define RCC_APB1LENR (*(volatile uint32_t *)0x44020C9CUL)
+#define TIM2_BASE    0x40000000UL
+#define TIM2_CR1     (*(volatile uint32_t *)(TIM2_BASE + 0x00UL))
+#define TIM2_SR      (*(volatile uint32_t *)(TIM2_BASE + 0x10UL))
+#define TIM2_EGR     (*(volatile uint32_t *)(TIM2_BASE + 0x14UL))
+#define TIM2_CCMR1   (*(volatile uint32_t *)(TIM2_BASE + 0x18UL))
+#define TIM2_CCER    (*(volatile uint32_t *)(TIM2_BASE + 0x20UL))
+#define TIM2_CNT     (*(volatile uint32_t *)(TIM2_BASE + 0x24UL))
+#define TIM2_PSC     (*(volatile uint32_t *)(TIM2_BASE + 0x28UL))
+#define TIM2_ARR     (*(volatile uint32_t *)(TIM2_BASE + 0x2CUL))
+#define TIM2_CCR1    (*(volatile uint32_t *)(TIM2_BASE + 0x34UL))
+#define TIM2_CCR2    (*(volatile uint32_t *)(TIM2_BASE + 0x38UL))
+
 #define SIG_PIN 15UL
 #define LED_PIN 5UL
 
@@ -129,7 +149,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.10";
+static const char app_version[] = "AM32_STM32C5_APP_V0.11";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -352,7 +372,7 @@ static void decode_burst(int n)
  * pulses) and idle-high (low pulses), so decode is
  * unchanged. dbg_idle_high records the armed level:
  * 1 = inverted/bidir line, 0 = normal idle-low. */
-static int capture_burst(void)
+static int capture_burst_gpio(void)
 {
     const uint32_t mask = 1UL << SIG_PIN;
     const uint32_t idle_cycles = 6UL * CYCLES_PER_US;
@@ -412,6 +432,101 @@ static int capture_burst(void)
     return n;
 }
 
+
+/* v0.11 (2026-12-26 bench: bootloader v0.11 write OK,
+ * app DShot300 throttle increase, LED unchanged):
+ * GPIO polling reads IDR over the AHB bridge; that
+ * read latency/jitter is comparable to the DShot300
+ * bit-1 low gap (0.83 us), so edges merge, CRC
+ * rejects, and the LED never sees a new value. Move
+ * edge timestamping into hardware: TIM2_CH1 (PA15
+ * AF1) input capture, with BOTH capture channels
+ * mapped on TI1 -- CCR1 on rising edges (CC1S=01,
+ * CC1P=0), CCR2 on falling edges (CC2S=10 maps IC2
+ * on tim_ti1, CC2P=1). Each channel then holds its
+ * timestamp for a full bit period (3.33 us at
+ * DShot300) instead of the 0.83 us opposite-edge
+ * gap, so the CPU poll of TIM2_SR cannot overrun
+ * a capture. Edges are collected per burst and
+ * sorted by timestamp before the existing CRC
+ * alignment search; polarity-agnostic decode is
+ * unchanged (idle-low and idle-high both work).
+ * If TIM2 capture produces no edges at all for
+ * 1 s (AF/register assumption wrong on this
+ * silicon), main falls back to the v0.10 GPIO
+ * polling burst, whose IDR read still works with
+ * PA15 in AF mode -- no worse than v0.10.
+ * dbg_tim_edges counts TIM2-captured edges so a
+ * debugger can prove which path is live. */
+static volatile uint32_t dbg_tim_edges;
+static void tim2_capture_init(void)
+{
+    RCC_APB1LENR |= (1UL << 0);         /* TIM2EN */
+    (void)RCC_APB1LENR;
+    TIM2_CR1 = 0UL;                     /* CEN off */
+    TIM2_PSC = 0UL;                     /* 48 MHz tick */
+    TIM2_ARR = 0xFFFFFFFFUL;
+    TIM2_CCMR1 = (1UL << 0)             /* CC1S=01: IC1 on TI1 */
+               | (2UL << 8);            /* CC2S=10: IC2 on TI1 */
+    /* CC1E rising (CC1P=0, CC1NP=0);
+     * CC2E falling (CC2P=1, CC2NP=0) */
+    TIM2_CCER = (1UL << 0) | (1UL << 4) | (1UL << 5);
+    TIM2_EGR = 1UL;                     /* UG: load PSC/ARR */
+    TIM2_SR = 0UL;
+    TIM2_CR1 = 1UL;                     /* CEN */
+}
+/* Capture one burst via TIM2. Returns edge count,
+ * 0 if no capture within 1 ms (caller updates LED
+ * and may fall back to GPIO polling). */
+static int capture_burst_tim(void)
+{
+    int n = 0;
+    uint32_t t0 = DWT_CYCCNT;
+    uint32_t last_cap = t0;
+    for (;;) {
+        uint32_t sr = TIM2_SR;
+        if (sr & 0x6UL) {               /* CC1IF|CC2IF */
+            if (sr & 0x2UL) {
+                uint32_t ts = TIM2_CCR1; /* read clears CC1IF */
+                if (n < 64) cap_edges[n++] = ts;
+                dbg_tim_edges++;
+            }
+            if (sr & 0x4UL) {
+                uint32_t ts = TIM2_CCR2;
+                if (n < 64) cap_edges[n++] = ts;
+                dbg_tim_edges++;
+            }
+            last_cap = DWT_CYCCNT;
+            last_edge_cycles = last_cap;
+            have_edge = true;
+            if (n >= 64)
+                break;
+            continue;
+        }
+        uint32_t now = DWT_CYCCNT;
+        if (n > 0 && now - last_cap > 6UL * CYCLES_PER_US)
+            break;                      /* burst complete */
+        if (n == 0 && now - t0 > 1000UL * CYCLES_PER_US)
+            return 0;                   /* no signal */
+        if (now - t0 > 3000UL * CYCLES_PER_US)
+            break;                      /* guard */
+    }
+    /* CCR1/CCR2 reads can append a pair out of order;
+     * sort by timestamp (insertion sort, n <= 64,
+     * runs between frames, not inside the burst). */
+    for (int i = 1; i < n; i++) {
+        uint32_t v = cap_edges[i];
+        int j = i - 1;
+        while (j >= 0 && (int32_t)(cap_edges[j] - v) > 0) {
+            cap_edges[j + 1] = cap_edges[j];
+            j--;
+        }
+        cap_edges[j + 1] = v;
+    }
+    dbg_idle_high = (GPIO_IDR & (1UL << SIG_PIN)) ? 1UL : 0UL;
+    return n;
+}
+
 /* ---- LED state reporting (blink-count encoded) -------- */
 /* Startup: 1.5 s solid, 0.5 s dark, once -- app-entered
  * marker, distinct from every bootloader pattern. If it
@@ -440,7 +555,19 @@ static void led_update(void)
         elapsed_us(last_frame_cycles) < 500000UL;
     bool fresh_edge = have_edge &&
         elapsed_us(last_edge_cycles) < 500000UL;
-    uint32_t ms = elapsed_us(0UL) / 1000UL;
+    /* Accumulated ms, not elapsed_us(0)/1000: CYCCNT
+     * wraps every ~89.5 s, after which the absolute
+     * ms jumped back to 0, ms-last_toggle_ms
+     * underflowed, and the LED toggled every update
+     * (dim/frozen, throttle change invisible). */
+    static uint32_t ms_accum;
+    static uint32_t last_ms_cycles;
+    uint32_t now_c = now_cycles();
+    ms_accum += (now_c - last_ms_cycles)
+              / (1000UL * CYCLES_PER_US);
+    if (now_c - last_ms_cycles >= 1000UL * CYCLES_PER_US)
+        last_ms_cycles = now_c;
+    uint32_t ms = ms_accum;
     if ((int32_t)(blip_until_cycles - now_cycles()) > 0) {
         led_set(false);     /* frame-count blip, 50 ms */
         return;
@@ -450,8 +577,13 @@ static void led_update(void)
          * 500 ms at permille ~0 down to 50 ms at 1000.
          * Turning the PWM/throttle up must visibly
          * speed the blink up. */
-        uint32_t half = 500UL -
-            (uint32_t)throttle_permille * 450UL / 1000UL;
+        /* Nonlinear: half-period 400 ms at permille 0
+         * to 25 ms at 1000, steep at the low end so a
+         * small throttle increase is visible (linear
+         * 500->50 made permille 0->100 a 45 ms change
+         * nobody can see). */
+        uint32_t inv = 1000UL - throttle_permille;
+        uint32_t half = 25UL + inv * inv * 375UL / 1000000UL;
         /* Toggle accumulator, not absolute ms/half
          * phase: a value change takes effect on the
          * next toggle instead of jumping phase. */
@@ -514,9 +646,15 @@ int main(void)
      * the line, pull-down only defines the no-signal
      * state). NOTE: bootloader uses pull-up idle-high
      * for passthrough; app stage is DShot idle-low. */
-    GPIO_MODER &= ~(3UL << (SIG_PIN * 2UL));
+    /* PA15 alternate function AF1 = TIM2_CH1 for
+     * hardware input capture (v0.11); IDR remains
+     * readable for the GPIO fallback / idle level. */
+    GPIO_AFRH = (GPIO_AFRH & ~(0xFUL << 28)) | (1UL << 28);
+    GPIO_MODER = (GPIO_MODER & ~(3UL << (SIG_PIN * 2UL)))
+               | (2UL << (SIG_PIN * 2UL));
     GPIO_PUPDR = (GPIO_PUPDR & ~(3UL << (SIG_PIN * 2UL)))
                | (2UL << (SIG_PIN * 2UL));
+    tim2_capture_init();
 
     /* App-entered marker: 1.5 s solid / 0.5 s dark.
      * Absent = still in bootloader (its waiting blink is
@@ -528,11 +666,11 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.10 marker: 100 ms on/off x6 (v0.9 was
-     * 200 ms x4) so the flashed image is provable. */
-    for (int i = 0; i < 6; i++) {
-        led_set(true);  delay_us(100000UL);
-        led_set(false); delay_us(100000UL);
+    /* v0.11 marker: 60 ms on/off x8 (v0.10 was
+     * 100 ms x6) so the flashed image is provable. */
+    for (int i = 0; i < 8; i++) {
+        led_set(true);  delay_us(60000UL);
+        led_set(false); delay_us(60000UL);
     }
 
     if (!settings_present()) {
@@ -545,7 +683,15 @@ int main(void)
     {
         uint32_t last_led = now_cycles();
         for (;;) {
-            int n = capture_burst();
+            int n = capture_burst_tim();
+            if (n == 0 && dbg_tim_edges == 0UL) {
+                /* TIM2 path never produced an edge:
+                 * fall back to v0.10 GPIO polling so a
+                 * wrong AF/register assumption cannot
+                 * regress below v0.10 behaviour. Once
+                 * TIM2 captures anything, stay on it. */
+                n = capture_burst_gpio();
+            }
             if (n > 0)
                 decode_burst(n);
             /* LED between bursts (capture timeout is

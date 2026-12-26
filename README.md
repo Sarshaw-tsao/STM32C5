@@ -110,3 +110,4 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   chunk program 在舊資料上失敗）與 partial payload
   續收相位鎖死；BAD 次數重複播放、寫入失敗不跳
   app。等待燈每秒六短閃。clang+lld 通過，未上板。
+- 2026-12-26：Bootloader v0.11 上板寫入已通（KKo 回報，寫入時 LED 長亮）。App v0.11：DShot300 提高油門 LED 沒變化，判讀 GPIO polling IDR 延遲漏 0.83µs 低電平，改 TIM2_CH1 雙通道硬體 capture（CCR1 上升/CCR2 下降同映射 TI1，PA15 AF1，RM0522 base/offset 查證），TIM2 無邊沿 fallback v0.10 polling；修 LED ms CYCCNT wrap 凍結、比例改非線性；開機 60ms×8。clang+lld 通過，未上板。
