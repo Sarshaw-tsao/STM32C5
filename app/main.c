@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.11 bench bring-up
+/* AM32 app firmware, STM32C5 v0.12 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -149,7 +149,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.11";
+static const char app_version[] = "AM32_STM32C5_APP_V0.12";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -562,28 +562,48 @@ static void led_update(void)
      * (dim/frozen, throttle change invisible). */
     static uint32_t ms_accum;
     static uint32_t last_ms_cycles;
+    static bool ms_started;
     uint32_t now_c = now_cycles();
-    ms_accum += (now_c - last_ms_cycles)
-              / (1000UL * CYCLES_PER_US);
-    if (now_c - last_ms_cycles >= 1000UL * CYCLES_PER_US)
+    if (!ms_started) {
+        ms_started = true;
         last_ms_cycles = now_c;
+    }
+    /* Advance by whole ms only, keeping the sub-ms
+     * remainder: v0.11 reset last_ms_cycles to now,
+     * discarding up to ~1 ms per update, so ms ran
+     * slow and the blink period stretched. */
+    uint32_t delta_ms = (now_c - last_ms_cycles)
+                      / (1000UL * CYCLES_PER_US);
+    ms_accum += delta_ms;
+    last_ms_cycles += delta_ms * 1000UL * CYCLES_PER_US;
     uint32_t ms = ms_accum;
-    if ((int32_t)(blip_until_cycles - now_cycles()) > 0) {
+    /* Frame-count blip only at throttle 0: at high
+     * throttle it just dimmed the proportional blink
+     * (v0.12 bench video, DShot 2000). */
+    if (throttle_permille == 0U &&
+        (int32_t)(blip_until_cycles - now_cycles()) > 0) {
         led_set(false);     /* frame-count blip, 50 ms */
         return;
     }
     if (fresh_frame && throttle_permille > 0U) {
-        /* Blink rate proportional to value: half-period
-         * 500 ms at permille ~0 down to 50 ms at 1000.
+        /* Blink rate proportional to value (below).
          * Turning the PWM/throttle up must visibly
          * speed the blink up. */
         /* Nonlinear: half-period 400 ms at permille 0
-         * to 25 ms at 1000, steep at the low end so a
-         * small throttle increase is visible (linear
-         * 500->50 made permille 0->100 a 45 ms change
-         * nobody can see). */
+         * to 100 ms at 1000, steep at the low end so a
+         * small throttle increase is visible.
+         * v0.11 went to 25 ms half-period at full
+         * throttle = 20 Hz flicker: bench video at
+         * DShot 2000 (permille ~976, half ~25 ms)
+         * showed LD1 as constant dim green, no visible
+         * blink -- 20 Hz aliases with the eye/camera
+         * and reads as half-brightness. 100 ms half
+         * (5 Hz) is the fastest clearly countable
+         * blink; the value is still readable across
+         * the range (400 ms at ~0, ~175 ms at 500,
+         * 100 ms at 1000). */
         uint32_t inv = 1000UL - throttle_permille;
-        uint32_t half = 25UL + inv * inv * 375UL / 1000000UL;
+        uint32_t half = 100UL + inv * inv * 300UL / 1000000UL;
         /* Toggle accumulator, not absolute ms/half
          * phase: a value change takes effect on the
          * next toggle instead of jumping phase. */
@@ -666,11 +686,11 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.11 marker: 60 ms on/off x8 (v0.10 was
-     * 100 ms x6) so the flashed image is provable. */
-    for (int i = 0; i < 8; i++) {
-        led_set(true);  delay_us(60000UL);
-        led_set(false); delay_us(60000UL);
+    /* v0.12 marker: 50 ms on/off x10 (v0.11 was
+     * 60 ms x8) so the flashed image is provable. */
+    for (int i = 0; i < 10; i++) {
+        led_set(true);  delay_us(50000UL);
+        led_set(false); delay_us(50000UL);
     }
 
     if (!settings_present()) {
