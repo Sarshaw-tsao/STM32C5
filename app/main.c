@@ -158,7 +158,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.17";
+static const char app_version[] = "AM32_STM32C5_APP_V0.18";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -631,23 +631,19 @@ static void led_update(void)
          * (1000+permille); standard PWM uses its real
          * pulse width, so 2100 is reachable there.
          * 50% duty square wave, half period 500/hz ms. */
-        /* v0.17 (KKo 2026-12-26): PWM 1000 (throttle
-         * 0) = LED solid on, not 1 Hz blink -- bench
-         * report "PWM1000 no long light" against
-         * v0.16, whose <1100 band blinked 1 Hz even
-         * at zero throttle. 1001..1099 stays 1 Hz,
-         * 1100+ mapping unchanged. dbg_led_hz = 0
-         * marks solid. */
-        if (signal_pwm_us <= 1000UL) {
+        /* v0.18 (KKo 2026-12-26): solid band widened
+         * to PWM <= 1100 (v0.17 was <=1000 solid,
+         * 1001..1099 1 Hz). Above 1100 the v0.15
+         * anchors are kept: 1101..1299 = 2 Hz,
+         * 1300 = 3 Hz, +1 Hz per +200, cap 7 Hz at
+         * >=2100; the 1 Hz band is gone.
+         * dbg_led_hz = 0 marks solid. */
+        if (signal_pwm_us <= 1100UL) {
             dbg_led_hz = 0UL;
             led_set(true);
         } else {
-            uint32_t hz;
-            if (signal_pwm_us < 1100UL) hz = 1UL;
-            else {
-                hz = 2UL + (signal_pwm_us - 1100UL) / 200UL;
-                if (hz > 7UL) hz = 7UL;
-            }
+            uint32_t hz = 2UL + (signal_pwm_us - 1100UL) / 200UL;
+            if (hz > 7UL) hz = 7UL;
             dbg_led_hz = hz;
             uint32_t half_ms = 500UL / hz;
             led_set((ms % (2UL * half_ms)) < half_ms);
@@ -758,15 +754,15 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.17 marker: 300 ms on / 200 ms off x4
-     * (v0.16 was 200/200 x4; longer on proves the
-     * new image). v0.16 marker: 200 ms on/off x4 -- slow enough
+    /* v0.18 marker: 300 ms on / 200 ms off x5
+     * (v0.17 was 300/200 x4; one more repeat proves
+     * the new image). v0.16 marker: 200 ms on/off x4 -- slow enough
      * to see with the eye (v0.15 25 ms x15 read as a
      * dim flicker and could not prove app entry).
      * With bootloader v0.12 this plays right after
      * DShot is detected, no configurator CMD_RUN
      * needed. */
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         led_set(true);  delay_us(300000UL);
         led_set(false); delay_us(200000UL);
     }
