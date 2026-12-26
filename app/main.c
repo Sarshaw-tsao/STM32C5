@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.3 bench bring-up
+/* AM32 app firmware, STM32C5 v0.7 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -101,10 +101,6 @@ static void delay_us(uint32_t us)
     uint32_t t0 = now_cycles();
     while (elapsed_us(t0) < us) { }
 }
-static bool sig_read(void)
-{
-    return (GPIO_IDR & (1UL << SIG_PIN)) != 0UL;
-}
 static void led_set(bool on)
 {
     GPIO_BSRR = on ? (1UL << LED_PIN)
@@ -133,7 +129,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.6";
+static const char app_version[] = "AM32_STM32C5_APP_V0.7";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -158,107 +154,197 @@ static bool settings_present(void)
     return false;
 }
 
-/* ---- DShot decode -------------------------------------- */
-static uint16_t last_throttle;      /* 0..2047 */
-static bool     last_telemetry_req __attribute__((used));
-/* reserved: bidirectional telemetry TX is next stage */
-static volatile bool last_bidir_crc; /* debugger-visible */
-static uint32_t last_frame_cycles;  /* last CRC-valid frame */
-static uint32_t last_edge_cycles;   /* last rising edge seen */
+/* ---- Signal decode: DShot + PWM family -------------- */
+/* v0.7 (2026-12-26 bench: bootloader v0.3 normal, app
+ * decode failed, LED did not vary with the PWM value):
+ * two candidate causes, both fixed here.
+ * (1) The old LED only distinguished throttle 0 vs >0,
+ *     so a changing value was invisible even when frames
+ *     decoded. LED blink rate is now proportional to
+ *     throttle permille (see led_update).
+ * (2) If the FC/tester sends a PWM-family signal
+ *     (standard PWM 1000-2000 us, OneShot125/42,
+ *     Multishot) instead of DShot, the old decoder
+ *     rejected every pulse. Capture now records one
+ *     burst and auto-detects: 16 pulses = DShot
+ *     (CRC-checked, normal + bidirectional inverted),
+ *     1 pulse = PWM family by width. Which signal KKo's
+ *     source sends is unconfirmed; this covers both.
+ * Debugger-visible diagnostics: dbg_mode (0 none,
+ * 1 DShot, 2 PWM, 3 OneShot125, 4 OneShot42,
+ * 5 Multishot), dbg_pulse_us, dbg_throttle_permille,
+ * dbg_frame_count, dbg_fail_count, dbg_last_edges. */
+static uint16_t throttle_permille;  /* 0..1000 */
+static volatile bool last_telemetry_req;
+static volatile bool last_bidir_crc;
+static uint32_t last_frame_cycles;
+static uint32_t last_edge_cycles;
 static bool     have_frame;
 static bool     have_edge;
+static volatile uint32_t dbg_mode;
+static volatile uint32_t dbg_pulse_us;
+static volatile uint32_t dbg_throttle_permille;
+static volatile uint32_t dbg_frame_count;
+static volatile uint32_t dbg_fail_count;
+static volatile uint32_t dbg_last_edges;
 
-/* Capture one 16-bit DShot frame, synced to the
- * inter-frame idle gap: require the line low for >= 8 us
- * (longer than any in-frame low: DShot150 bit-0 low is
- * 4.17 us) before the first rising edge, so capture
- * cannot phase-lock mid-frame. Tight loops compare raw
- * cycles only -- no division per poll.
- * Returns true only on a CRC-valid frame; normal and
- * bidirectional (inverted) CRC both accepted. */
-static bool dshot_capture(void)
+static uint16_t clamp_permille(int32_t v)
 {
-    uint32_t high[16];
-    uint32_t rise[16];
-    const uint32_t gap_cycles = 8UL * CYCLES_PER_US;
-    const uint32_t timeout_cycles = 3000UL * CYCLES_PER_US;
-    uint32_t t_start = now_cycles();
-    uint32_t low_since = t_start;
-    bool gap_seen = false;
+    if (v < 0) return 0U;
+    if (v > 1000) return 1000U;
+    return (uint16_t)v;
+}
+static bool decode_success(uint32_t mode, uint16_t permille)
+{
+    dbg_mode = mode;
+    throttle_permille = permille;
+    dbg_throttle_permille = permille;
+    dbg_frame_count++;
+    last_frame_cycles = now_cycles();
+    have_frame = true;
+    return true;
+}
 
-    /* Phase 1: wait for idle gap, then frame start. */
-    for (;;) {
-        uint32_t now = now_cycles();
-        if (now - t_start > timeout_cycles) return false;
-        if (sig_read()) {
-            last_edge_cycles = now;
-            have_edge = true;
-            if (gap_seen) break;    /* frame start edge */
-            low_since = now;
-        } else {
-            if (now - low_since >= gap_cycles) gap_seen = true;
+/* Capture one burst synced to the idle-low gap, then
+ * decode. Tight edge loop reads IDR only and stores
+ * CYCCNT on change; burst ends after a sustained low
+ * (poll count, far longer than any in-frame DShot low:
+ * DShot150 bit-0 low is 4.17 us) or at 32 edges. */
+static bool signal_capture(void)
+{
+    volatile uint32_t *idr =
+        (volatile uint32_t *)(GPIOA_BASE + 0x10UL);
+    const uint32_t mask = 1UL << SIG_PIN;
+    uint32_t edges[32];
+    int n = 0;
+
+    /* Phase A: require line low >= 12 us (idle gap;
+     * longer than DShot150 in-frame low 4.17 us).
+     * Timeout 25 ms covers 50 Hz PWM period. */
+    {
+        uint32_t t0 = now_cycles();
+        uint32_t low_since = t0;
+        bool low = false;
+        for (;;) {
+            uint32_t now = now_cycles();
+            if (now - t0 > 25000UL * CYCLES_PER_US)
+                return false;
+            if (*idr & mask) {
+                low = false;
+                last_edge_cycles = now;
+                have_edge = true;
+            } else if (!low) {
+                low = true;
+                low_since = now;
+            } else if (now - low_since >=
+                       12UL * CYCLES_PER_US) {
+                break;
+            }
         }
     }
 
-    /* Phase 2: record 32 edges in one tight loop.
-     * v0.2 nested while loops re-read CYCCNT and checked
-     * a timeout on every poll; at DShot600 the low gap
-     * between bits is ~0.42 us (20 cycles) and polls
-     * missed it, merging bits -- throttle arrived but
-     * unstable (KKo bench 2026-12-26). Here the loop
-     * only reads IDR and stores CYCCNT on change;
-     * timeout is a poll counter, not a clock read. */
+    /* Phase B: tight wait for rising edge, timestamp
+     * it in the same loop that records the burst --
+     * v0.3 timestamped the first edge after a slower
+     * phase-1 loop, shortening the first pulse. */
     {
-        volatile uint32_t *idr =
-            (volatile uint32_t *)(GPIOA_BASE + 0x10UL);
-        uint32_t edges[32];
-        int n = 0;
-        uint32_t prev = *idr & (1UL << SIG_PIN);
-        /* frame start edge already seen: record it */
-        edges[n++] = now_cycles();
-        uint32_t polls = 0;
+        uint32_t t0 = now_cycles();
+        while (!(*idr & mask)) {
+            if (now_cycles() - t0 >
+                25000UL * CYCLES_PER_US)
+                return false;
+        }
+    }
+    edges[n++] = DWT_CYCCNT;
+    last_edge_cycles = edges[0];
+    have_edge = true;
+
+    {
+        uint32_t prev = mask;
+        uint32_t low_polls = 0;
+        uint32_t high_polls = 0;
         while (n < 32) {
-            uint32_t cur = *idr & (1UL << SIG_PIN);
+            uint32_t cur = *idr & mask;
             if (cur != prev) {
                 edges[n++] = DWT_CYCCNT;
                 prev = cur;
-                polls = 0;
-            } else if (++polls > 20000UL) {
-                return false;   /* ~ >20 us stuck */
+                low_polls = 0;
+                high_polls = 0;
+            } else if (!cur) {
+                if (++low_polls > 600UL) break;
+            } else {
+                if (++high_polls > 200000UL) break;
             }
         }
+    }
+    dbg_last_edges = (uint32_t)n;
+    if (n >= 2) last_edge_cycles = edges[n - 1];
+
+    if (n == 2) {
+        /* Single pulse: PWM family, classify by width. */
+        uint32_t us = (edges[1] - edges[0]) /
+                      CYCLES_PER_US;
+        dbg_pulse_us = us;
+        if (us >= 800UL && us <= 2200UL)
+            return decode_success(2UL, clamp_permille(
+                (int32_t)us - 1000));
+        if (us >= 100UL && us <= 280UL)
+            return decode_success(3UL, clamp_permille(
+                ((int32_t)us - 125) * 8));
+        if (us >= 35UL && us <= 95UL)
+            return decode_success(4UL, clamp_permille(
+                ((int32_t)us - 42) * 1000 / 42));
+        if (us >= 4UL && us <= 30UL)
+            return decode_success(5UL, clamp_permille(
+                ((int32_t)us - 5) * 1000 / 20));
+        dbg_fail_count++;
+        return false;
+    }
+
+    if (n != 32) {
+        dbg_fail_count++;
+        return false;
+    }
+
+    /* 16 pulses: DShot. */
+    {
+        uint32_t high[16];
+        uint32_t rise[16];
         for (int i = 0; i < 16; i++) {
             rise[i] = edges[i * 2];
             high[i] = edges[i * 2 + 1] - edges[i * 2];
         }
-        last_edge_cycles = edges[31];
-        have_edge = true;
+        uint32_t period = (rise[15] - rise[0]) / 15UL;
+        /* DShot150/300/600 periods: 320/160/80 cycles */
+        if (period < 60UL || period > 400UL) {
+            dbg_fail_count++;
+            return false;
+        }
+        uint16_t frame = 0;
+        for (int i = 0; i < 16; i++) {
+            frame = (uint16_t)(frame << 1);
+            if (high[i] * 100UL > period * 56UL)
+                frame |= 1U;
+        }
+        uint16_t value = (uint16_t)(frame >> 4);
+        uint16_t crc = (uint16_t)(frame & 0xFU);
+        uint16_t calc = (uint16_t)(
+            (value ^ (value >> 4) ^ (value >> 8)) & 0xFU);
+        if (crc == calc) {
+            last_bidir_crc = false;
+        } else if (crc == (uint16_t)(~calc & 0xFU)) {
+            last_bidir_crc = true;
+        } else {
+            dbg_fail_count++;
+            return false;
+        }
+        uint16_t throttle = (uint16_t)(value >> 1);
+        last_telemetry_req = (value & 1U) != 0U;
+        uint16_t permille = throttle <= 47U ? 0U :
+            clamp_permille((int32_t)(throttle - 48U) *
+                           1000 / 1999);
+        return decode_success(1UL, permille);
     }
-    uint32_t period = (rise[15] - rise[0]) / 15UL;
-    if (period < 60UL || period > 400UL) return false;
-
-    uint16_t frame = 0;
-    for (int i = 0; i < 16; i++) {
-        frame = (uint16_t)(frame << 1);
-        if (high[i] * 100UL > period * 56UL) frame |= 1U;
-    }
-    uint16_t value = (uint16_t)(frame >> 4);
-    uint16_t crc = (uint16_t)(frame & 0xFU);
-    uint16_t calc = (uint16_t)((value ^ (value >> 4) ^
-                                (value >> 8)) & 0xFU);
-    if (crc == calc) {
-        last_bidir_crc = false;
-    } else if (crc == (uint16_t)(~calc & 0xFU)) {
-        last_bidir_crc = true;  /* bidirectional DShot */
-    } else {
-        return false;
-    }
-
-    last_throttle = (uint16_t)(value >> 1);
-    last_telemetry_req = (value & 1U) != 0U;
-    last_frame_cycles = now_cycles();
-    have_frame = true;
-    return true;
 }
 
 /* ---- LED state reporting (blink-count encoded) -------- */
@@ -290,15 +376,22 @@ static void led_update(void)
     bool fresh_edge = have_edge &&
         elapsed_us(last_edge_cycles) < 500000UL;
     uint32_t ms = elapsed_us(0UL) / 1000UL;
-    if (fresh_frame && last_throttle > 0U) {
-        led_set((ms / 100UL) % 2UL == 0UL);
+    if (fresh_frame && throttle_permille > 0U) {
+        /* Blink rate proportional to value: half-period
+         * 500 ms at permille ~0 down to 50 ms at 1000.
+         * Turning the PWM/throttle up must visibly
+         * speed the blink up. */
+        uint32_t half = 500UL -
+            (uint32_t)throttle_permille * 450UL / 1000UL;
+        led_set((ms / half) % 2UL == 0UL);
+    } else if (fresh_frame && dbg_mode == 1UL) {
+        led_set(true);          /* DShot, throttle 0 */
     } else if (fresh_frame) {
-        led_set(!(last_telemetry_req &&
-                  (ms / 100UL) % 10UL == 9UL));
+        led_set(blink_group(ms, 2UL)); /* PWM, value 0 */
     } else if (fresh_edge) {
-        led_set(blink_group(ms, 3UL));
+        led_set(blink_group(ms, 3UL)); /* decode fail */
     } else {
-        led_set(blink_group(ms, 1UL));
+        led_set(blink_group(ms, 1UL)); /* no edges */
     }
 }
 
@@ -358,8 +451,8 @@ int main(void)
      * hard to miss and distinct from every
      * bootloader pattern. */
     for (int i = 0; i < 3; i++) {
-        led_set(true);  delay_us(1000000UL);
-        led_set(false); delay_us(300000UL);
+        led_set(true);  delay_us(400000UL);
+        led_set(false); delay_us(200000UL);
     }
 
     if (!settings_present()) {
@@ -370,7 +463,7 @@ int main(void)
     }
 
     for (;;) {
-        (void)dshot_capture();
+        (void)signal_capture();
         led_update();
     }
 }

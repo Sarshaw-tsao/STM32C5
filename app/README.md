@@ -84,3 +84,5 @@ configurator CMD_RUN 或直接以 app 向量啟動驗證；
 - v0.5: remove ". = 0x0800E000" from .file_name in linker script; GNU ld (arm-none-eabi-ld) adds section VMA to dot assignment inside a section, giving 0x1001BFE0 outside FLASH (v0.4 compile failed on KKo machine; lld linked it locally). file_name[32] already fills the 32 B record; ASSERT added.
 
 - v0.6: app.hex 改 --change-addresses=-0x08000000 rebased offset 0（signature 0x1506 flash_offset=0，configurator 在 hex 0xDFE0 找 file name，v0.5 的 0x0800DFE0 找不到）；app-stlink.hex 保留絕對位址給 ST-LINK。版本字串 V0.6。configurator 請選 app.hex，不要選 app-stlink.hex。
+
+- v0.7: bootloader v0.3 功能正常，但 app 解 DShot 不成功、LED 沒依 PWM 數值變化（KKo 2026-12-26）。兩個候選原因一起修：(1) 舊 LED 只分油門 0 與 >0，數值變化看不出來，改閃爍速度隨油門 permille 比例變化（半週期 500ms→50ms）；(2) 訊號源若是 PWM 家族（標準 PWM 1000–2000µs / OneShot125/42 / Multishot）而非 DShot，舊版全拒，改 burst 自動偵測：16 脈衝=DShot（CRC 含雙向反相）、1 脈衝=PWM 家族依寬度分類。開機標記改 400ms 亮/200ms 滅 ×3。判讀：每 2 秒 1 閃=無邊沿、3 閃=有邊沿解碼失敗、恆亮=DShot 油門 0、2 閃=PWM 值 0、閃爍速度隨數值變快=解碼成功。Debugger 變數 dbg_mode/dbg_pulse_us/dbg_throttle_permille/dbg_frame_count/dbg_fail_count/dbg_last_edges。訊號源實際是 DShot 還是 PWM 未確認，本版兩者都收。
