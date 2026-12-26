@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.8 flash-timing + LED latch fix
+/* AM32 bootloader, STM32C5 v0.9 BAD-readable + payload-gap fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -149,6 +149,29 @@
  *     writes BSRR on change and led_update is
  *     throttled to 1 ms, so RX wait loops no longer
  *     hammer GPIO/division between start edges.
+ *   - v0.9 (2026-12-26, v0.8 bench: still stuck at
+ *     cmd_DeviceWrite 1%, LED continuous fast blink):
+ *     the v0.8 BAD latch had no inter-event pause, so
+ *     FC retries retriggering BAD right after each
+ *     count played out made 200/200 ms blink look
+ *     continuous -- the reason count was still
+ *     unreadable, and fault (40/40) could not be told
+ *     from it by eye. BAD events now end with a
+ *     1.2 s dark pause inside the latch, so the count
+ *     is countable; fault is now mostly-on with a
+ *     100 ms dark blip each second, unlike anything
+ *     else. Two write-path suspects also fixed:
+ *     (1) payload reception used the 5-bit burst-gap
+ *     timeout while waiting for the first payload
+ *     byte after SET_BUFFER (and between payload
+ *     bytes); an FC pause longer than ~260 us there
+ *     split the payload and phase-locked retries.
+ *     Payload waits now allow 50 ms gaps.
+ *     (2) CMD_RUN decoded from garbage could jump to
+ *     the app mid-flash (LED then shows the app
+ *     pattern, configurator stuck at DeviceWrite);
+ *     CMD_RUN now jumps only after a successful
+ *     PROG in this session, otherwise ACKs and stays.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -179,7 +202,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 8U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 9U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -273,8 +296,8 @@ static void delay_us(uint32_t us)
  * Patterns stay distinguishable if inverted. v0.7 split
  * the old ambiguous fast blink (fault vs read-OK vs
  * repeated BAD all looked alike on the bench):
- *   waiting (no session): three 60 ms blinks per second
- *                         (v0.8 marker; v0.7 double)
+ *   waiting (no session): four 60 ms blinks per second
+ *                         (v0.9 marker; v0.8 triple)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              double blink 150/150 ms x2
  *   write OK:             solid on 500 ms, then session
@@ -286,8 +309,10 @@ static void delay_us(uint32_t us)
  *                         5 = unknown/long burst,
  *                         6 = program failed,
  *                         7 = verify failed
- *   fault:                40/40 ms forever (much faster
- *                         than anything else)
+ *   fault:                mostly on, 100 ms dark blip
+ *                         each second (v0.9; was 40/40,
+ *                         indistinguishable from BAD
+ *                         retriggered by FC retries)
  * Events are non-blocking (checked in led_update during
  * RX idle) so they never eat a burst. */
 static bool led_session;
@@ -295,6 +320,7 @@ static uint32_t led_epoch_cycles;
 static uint32_t led_event_start_cycles;
 static uint32_t led_event_ms;      /* 0 = no event */
 static uint32_t led_event_kind;    /* 1 solid, 2 read x2, 3 bad */
+static uint32_t led_event_count;   /* BAD blink count */
 static int led_state = -1;
 static void led_set(bool on)
 {
@@ -320,7 +346,12 @@ static void led_update(void)
             if (led_event_kind == 1UL) {
                 led_set(true);
             } else if (led_event_kind == 3UL) {
-                led_set((e / 200UL) % 2UL == 0UL);
+                /* count blinks, then 1.2 s dark pause
+                 * inside the latch (v0.9) so retries
+                 * cannot merge counts into continuous
+                 * blink */
+                led_set(e < led_event_count * 400UL &&
+                        (e / 200UL) % 2UL == 0UL);
             } else {
                 led_set((e / 150UL) % 2UL == 0UL);
             }
@@ -335,7 +366,8 @@ static void led_update(void)
         on = t < 500UL;
     } else {
         on = t < 60UL || (t >= 180UL && t < 240UL) ||
-             (t >= 360UL && t < 420UL);
+             (t >= 360UL && t < 420UL) ||
+             (t >= 540UL && t < 600UL);
     }
     led_set(on);
 }
@@ -365,7 +397,8 @@ static void led_bad_blink(uint32_t count)
         return;
     }
     led_event_kind = 3UL;
-    led_event_ms = count * 400UL;
+    led_event_count = count;
+    led_event_ms = count * 400UL + 1200UL;
     led_event_start_cycles = now_cycles();
     led_set(true);
 }
@@ -379,8 +412,8 @@ static void fault_blink(void)
     DEMCR |= (1UL << 24);
     DWT_CTRL |= 1UL;
     for (;;) {
-        led_set(true);  delay_us(40000UL);
-        led_set(false); delay_us(40000UL);
+        led_set(true);  delay_us(900000UL);
+        led_set(false); delay_us(100000UL);
     }
 }
 void HardFault_Handler(void)  { fault_blink(); }
@@ -432,7 +465,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.8";
+    "AM32_STM32C5_BOOTLOADER_V0.9";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -674,6 +707,7 @@ static bool initialized;
 static uint32_t cur_address;       /* absolute or devinfo ptr */
 static bool cur_is_devinfo;
 static uint32_t continue_address;
+static bool prog_done_this_session;
 
 static void send_ack(void)     { tx_one(0x30U); }
 /* reason = BAD blink count: 3 range, 4 save fail, 5 unknown */
@@ -689,6 +723,7 @@ static void send_device_info(void)
      * 9 deviceInfo bytes exactly as MCXA174 verified. */
     tx_string(devinfo.device_info, 9UL);
     initialized = true;
+    prog_done_this_session = false;
     led_session = true;
     led_epoch_cycles = now_cycles();
 }
@@ -759,7 +794,17 @@ static void decode(void)
     case CMD_RUN:
         if (rx_count == 4UL && rx_buf[1] == 0U &&
             rx_buf[2] == 0U && rx_buf[3] == 0U) {
-            jump_to_app();
+            /* v0.9: only jump after a successful PROG
+             * this session. Garbage decoding as
+             * 00 00 00 00 mid-flash otherwise jumps to
+             * the app (its LED pattern then looks like
+             * continuous fast blink) and configurator
+             * sticks at cmd_DeviceWrite. */
+            if (prog_done_this_session) {
+                jump_to_app();
+            } else {
+                send_ack();
+            }
         }
         return;
     case CMD_PROG_FLASH: {
@@ -782,6 +827,7 @@ static void decode(void)
              * hit the identical-data fast ACK. Only the
              * CONTINUE magic advances. */
             continue_address = cur_address + payload_size;
+            prog_done_this_session = true;
             send_ack();
             led_event(true, 500UL);   /* write OK */
         } else {
@@ -900,8 +946,14 @@ static enum rx_result rx_one(bool mid_message)
     t0 = now_cycles();
     while (sig_read()) {                     /* wait start edge */
         led_update();
-        if (mid_message &&
-            elapsed_us(t0) > 5UL * (BIT_US_X12 / 12UL)) {
+        /* v0.9: payload waits allow 50 ms gaps. The
+         * 5-bit burst-gap timeout while waiting for
+         * the first payload byte after SET_BUFFER
+         * (FC pause can exceed ~260 us) split the
+         * payload and phase-locked every retry. */
+        uint32_t gap_us = incoming_payload ? 50000UL
+                          : 5UL * (BIT_US_X12 / 12UL);
+        if (mid_message && elapsed_us(t0) > gap_us) {
             return RX_GAP;
         }
     }

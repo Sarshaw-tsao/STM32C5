@@ -86,3 +86,11 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   BAD 計數分 4 erase/6 program/7 verify 且 latch 不
   被 retry/噪聲重啟；LED 節流。等待每秒三短閃。
   clang+lld 通過，未上板。
+- 2026-12-26：Bootloader v0.8 上板仍卡 cmd_DeviceWrite
+  1%、LED 持續快閃。v0.9：BAD latch 加 1.2 秒暗
+  pause 使計數可讀（retry 重觸發曾使 200/200 閃爍
+  連續）、fault 改恆亮每秒暗 blip；payload 等待
+  gap 容許 50 ms（原 5-bit 門檻可能切開 SET_BUFFER
+  後的 payload）；CMD_RUN 僅在本 session 成功 PROG
+  後才跳 app（垃圾解碼跳 app 嫌疑）。等待每秒四
+  短閃。clang+lld 通過，未上板。

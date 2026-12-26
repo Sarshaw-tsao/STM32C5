@@ -194,3 +194,25 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   閃爍不應再加速。clang -Werror + lld link 通過
   （.text 0x1393、.file_name 0x0800DFE0），未
   arm-none-eabi-gcc build、未上板。
+
+- v0.9（2026-12-26，v0.8 上板：仍卡 cmd_DeviceWrite 1%、
+  LED 持續快閃）：v0.8 BAD latch 無事件間隔，FC retry 在
+  計數播完後立即重觸發，200/200 ms 閃爍看起來連續，
+  原因次數仍讀不出來，fault 40/40 也分不出。BAD 事件
+  尾端加 1.2 秒暗 pause（latch 內），次數可數；fault
+  改恆亮為主、每秒 100 ms 暗 blip，與其他圖案全不同。
+  寫入路徑兩嫌疑一起修：(1) payload 接收等第一個
+  payload byte（SET_BUFFER 後）與 payload byte 間原用
+  5-bit burst-gap timeout，FC 停頓超過約 260 µs 就切開
+  payload、retry 相位鎖死；payload 等待改容許 50 ms
+  gap。(2) 垃圾解碼成 CMD_RUN 可能在刷機中跳進 app
+  （LED 變 app 圖案、configurator 卡 DeviceWrite）；
+  CMD_RUN 改為本 session 有成功 PROG 後才跳，否則
+  ACK 留在 bootloader。等待燈改每秒四短閃作 v0.9
+  標記，版本字串 V0.9、EEPROM byte 2 = 9。判讀：
+  ST-LINK 燒 bootloader.hex（每秒四短閃 = v0.9），
+  configurator 刷 app.hex 應過 1%；若仍卡，數 BAD
+  慢閃次數回報（2=CRC、3=範圍、4=erase、5=未知、
+  6=program、7=verify，計數後有 1.2 秒暗 pause），
+  恆亮每秒暗 blip 才是 fault。clang -Werror + lld
+  link 通過，未 arm-none-eabi-gcc build、未上板。
