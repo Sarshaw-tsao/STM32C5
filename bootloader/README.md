@@ -290,3 +290,4 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   clang -Werror + lld link 通過（.text 0x1737、
   .file_name 0x0800DFE0），未 arm-none-eabi-gcc
   build、未上板。
+- v0.13: app v0.18 上板 PWM≤1100 沒恆亮、不接 FC 也快速閃爍（KKo 2026-12-26）。判讀：快速閃爍是 bootloader 等待燈（每秒七短閃），app 根本沒跑——v0.12 autojump 只認 DShot 快邊沿，且 receive_burst 在 idle-high（無 FC pull-up）/PWM 線上永遠 block 在 rx_one，檢查不再重跑。修：(1) PWM 家族脈衝偵測（idle-low ≥1ms 後 100–2200µs 高脈衝，200ms 內 3 個即跳 app；passthrough idle-high、最長低段 ~470µs 不可能觸發）；(2) 開機 3 秒內無 session 自動跳有效 app（無 FC → app 無邊沿圖案每 2 秒 1 閃）；configurator 須在上電/reset 後 3 秒內開始 BootInit search，session 建立後搜尋/read/write 不受影響；(3) pre-session rx_one idle 300ms timeout 回主迴圈重查。等待燈改每秒八短閃作 v0.13 標記，版本字串 V0.13、EEPROM byte 2 = 13。判讀：ST-LINK 燒 bootloader.hex（每秒八短閃），3 秒後應自動進 app（開機標記 300/200×6）；不接 FC = 每 2 秒 1 閃；PWM≤1100 恆亮。clang -Werror + lld 通過，未上板。

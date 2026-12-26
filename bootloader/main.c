@@ -257,7 +257,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 12U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 13U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -351,8 +351,9 @@ static void delay_us(uint32_t us)
  * Patterns stay distinguishable if inverted. v0.7 split
  * the old ambiguous fast blink (fault vs read-OK vs
  * repeated BAD all looked alike on the bench):
- *   waiting (no session): seven 40 ms blinks per second
- *                         (v0.12 marker; v0.11 six)
+ *   waiting (no session): eight 40 ms blinks per second
+ *                         (v0.13 marker; v0.12 seven)
+ *                         for up to 3 s, then auto-jump
  *   session active:       500 ms on / 500 ms off
  *   read OK:              double blink 150/150 ms x2
  *   write OK:             solid on 500 ms, then session
@@ -427,8 +428,8 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        /* v0.12 marker: seven 40 ms blinks, 100 ms pitch */
-        on = t < 700UL && (t % 100UL) < 40UL;
+        /* v0.13 marker: eight 40 ms blinks, 100 ms pitch */
+        on = t < 800UL && (t % 100UL) < 40UL;
     }
     led_set(on);
 }
@@ -528,7 +529,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.12";
+    "AM32_STM32C5_BOOTLOADER_V0.13";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -1090,6 +1091,16 @@ static enum rx_result rx_one(bool mid_message)
         if (mid_message && elapsed_us(t0) > gap_us) {
             return RX_GAP;
         }
+        /* v0.13: pre-session idle must not block forever
+         * (v0.12 sat here with no FC / PWM signal, LED
+         * waiting pattern = continuous fast blink, app
+         * never ran). Return so main re-runs the signal
+         * autojump check and the 3 s no-session jump.
+         * Session/mid-message waits are unchanged. */
+        if (!initialized && !mid_message &&
+            elapsed_us(t0) > 300000UL) {
+            return RX_GAP;
+        }
     }
     uint32_t t_edge = now_cycles();
 
@@ -1181,32 +1192,96 @@ static uint32_t cmd_expected_len(uint8_t cmd)
  * never runs, so search/read/write are untouched.
  * No valid app: stay in bootloader (silent, never
  * drive BAD against the FC output). */
+static uint32_t boot_start_cycles;
 static void dshot_autojump_check(void)
 {
     if (initialized || incoming_payload)
         return;
     if (!app_vector_valid())
         return;
+    /* v0.13 (2026-12-26 bench: app v0.18, PWM <=1100
+     * no solid LED, fast blink even with FC removed):
+     * that fast blink was this bootloader's waiting
+     * pattern (7 blinks/s), not the app at all. v0.12
+     * autojump only recognised DShot fast edges, and
+     * receive_burst blocked forever in rx_one on an
+     * idle-high (no FC, pull-up) or PWM line, so the
+     * check never even re-ran. Three exits now:
+     * (1) DShot fast edges (v0.12, unchanged);
+     * (2) PWM-family pulses: idle-LOW >= 1 ms, then a
+     *     high pulse 100..2200 us, three such pulses
+     *     within 200 ms. Passthrough is idle-high and
+     *     its longest low run is ~470 us (0x00 byte),
+     *     so it cannot qualify;
+     * (3) no session within 3 s of boot: jump to the
+     *     valid app (no-FC case -> app no-edge pattern
+     *     1 blink / 2 s). Configurator must start its
+     *     BootInit search inside the 3 s window after
+     *     power/reset; once a session exists none of
+     *     this runs, search/read/write untouched. */
+    if (elapsed_us(boot_start_cycles) > 3000000UL)
+        jump_to_app();              /* never returns */
+    static uint32_t pwm_pulses;
+    static uint32_t pwm_first_cycles;
     uint32_t t0 = now_cycles();
     uint32_t last_edge = t0;
+    uint32_t low_since = t0;
+    uint32_t rise = 0;
     bool have_edge = false;
     bool prev = sig_read();
+    if (prev)
+        low_since = 0;              /* idle-high: no PWM */
     uint32_t fast = 0;
-    while (elapsed_us(t0) < 250UL) {
+    while (elapsed_us(t0) < 15000UL) {
         bool cur = sig_read();
+        uint32_t now = now_cycles();
         if (cur != prev) {
             prev = cur;
-            uint32_t now = now_cycles();
             if (have_edge) {
-                if ((uint32_t)(now - last_edge) >=
-                        10UL * CYCLES_PER_US)
-                    break;  /* slow interval: not DShot */
-                if (++fast >= 8UL)
-                    jump_to_app();   /* never returns */
+                uint32_t interval = now - last_edge;
+                if (interval < 10UL * CYCLES_PER_US) {
+                    if (++fast >= 8UL)
+                        jump_to_app();
+                } else {
+                    fast = 0;
+                }
             }
             have_edge = true;
             last_edge = now;
+            if (cur) {              /* rising */
+                rise = (low_since &&
+                        now - low_since >=
+                            1000UL * CYCLES_PER_US)
+                       ? now : 0;
+            } else {                /* falling */
+                if (rise) {
+                    uint32_t width_us =
+                        (now - rise) / CYCLES_PER_US;
+                    if (width_us >= 100UL &&
+                        width_us <= 2200UL) {
+                        if (pwm_pulses == 0UL ||
+                            elapsed_us(pwm_first_cycles) >
+                                200000UL) {
+                            pwm_pulses = 1UL;
+                            pwm_first_cycles = now;
+                        } else if (++pwm_pulses >= 3UL) {
+                            jump_to_app();
+                        }
+                    }
+                    rise = 0;
+                }
+                low_since = now;
+            }
         }
+        /* Idle-high stable: passthrough / no signal.
+         * Bail quickly so a BootInit byte starting now
+         * is received by receive_burst, not eaten here
+         * (DShot bidir fast edges already counted). */
+        if (prev && elapsed_us(last_edge) > 2000UL)
+            break;
+        if (!prev && !have_edge &&
+            elapsed_us(t0) > 2000UL)
+            break;                  /* idle-low, no pulse */
     }
     led_update();
 }
@@ -1334,6 +1409,7 @@ int main(void)
     (void)FLASH_ACR;
 
     led_epoch_cycles = now_cycles();
+    boot_start_cycles = now_cycles();
     for (;;) {
         dshot_autojump_check();
         receive_burst();
