@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.10 session-recovery fix
+/* AM32 bootloader, STM32C5 v0.11 identical-page-start fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -194,6 +194,38 @@
  *     a successful PROG. Streaming decode also runs
  *     pre-session now, else SET_BUFFER+payload merged
  *     into one long burst and was discarded whole.
+ *   - v0.11 (2026-12-26, v0.10 bench: still stuck at
+ *     cmd_DeviceWrite 1%; video LED analysis: 100/100 ms
+ *     x6 = app v0.10 boot marker, i.e. the old app was
+ *     still in flash and the board had jumped to it after
+ *     the failed write, so no BAD count was visible).
+ *     Two write-path bugs fixed:
+ *     (1) Identical-data fast ACK at a page-start chunk
+ *     skipped the page erase. Configurator writeHex sends
+ *     no DevicePageErase (official four_way.ts), so the
+ *     bootloader must erase in PROG; if the first chunk
+ *     of a page already matches flash (reflashing the
+ *     same app), later differing chunks then program
+ *     over old data and fail (ECC/program error) on
+ *     every retry. Page-start chunks now erase+rewrite
+ *     unless the page was already erased this session
+ *     (mask), which keeps FC retry idempotent.
+ *     Betaflight BL_WriteFlash ACK window is 500 ms
+ *     (serial_4way_avrootloader.c), not ~40 ms, so
+ *     erase+256 B fits.
+ *     (2) Partial payload was kept for resume across a
+ *     50 ms gap; an FC/configurator retry then had its
+ *     SET_ADDRESS consumed as payload continuation
+ *     (phase lock). Payload bytes now allow only a
+ *     2 ms inter-byte gap (Betaflight sends the payload
+ *     back-to-back; first byte gets 12 ms for its 4 ms
+ *     no-ACK wait after SET_BUFFER), and an incomplete
+ *     payload is discarded + BAD CRC, never resumed.
+ *     Diagnostics: BAD blink count now repeats until
+ *     the next ACK, and CMD_RUN does not jump to the
+ *     app if any write failed this session, so the
+ *     failure count stays readable on video instead of
+ *     being replaced by the app boot marker.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -224,7 +256,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 10U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 11U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -318,8 +350,8 @@ static void delay_us(uint32_t us)
  * Patterns stay distinguishable if inverted. v0.7 split
  * the old ambiguous fast blink (fault vs read-OK vs
  * repeated BAD all looked alike on the bench):
- *   waiting (no session): five 60 ms blinks per second
- *                         (v0.10 marker; v0.9 quadruple)
+ *   waiting (no session): six 60 ms blinks per second
+ *                         (v0.11 marker; v0.10 five)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              double blink 150/150 ms x2
  *   write OK:             solid on 500 ms, then session
@@ -343,6 +375,8 @@ static uint32_t led_event_start_cycles;
 static uint32_t led_event_ms;      /* 0 = no event */
 static uint32_t led_event_kind;    /* 1 solid, 2 read x2, 3 bad */
 static uint32_t led_event_count;   /* BAD blink count */
+static bool led_bad_repeat;        /* BAD count repeats
+                                    * until next ACK (v0.11) */
 static int led_state = -1;
 static void led_set(bool on)
 {
@@ -379,6 +413,11 @@ static void led_update(void)
             }
             return;
         }
+        if (led_bad_repeat && led_event_kind == 3UL) {
+            led_event_start_cycles = now_cycles();
+            led_set(true);
+            return;
+        }
         led_event_ms = 0UL;
         led_epoch_cycles = now_cycles();
     }
@@ -387,15 +426,17 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 60UL || (t >= 180UL && t < 240UL) ||
-             (t >= 360UL && t < 420UL) ||
-             (t >= 540UL && t < 600UL) ||
-             (t >= 720UL && t < 780UL);
+        on = t < 60UL || (t >= 160UL && t < 220UL) ||
+             (t >= 320UL && t < 380UL) ||
+             (t >= 480UL && t < 540UL) ||
+             (t >= 640UL && t < 700UL) ||
+             (t >= 800UL && t < 860UL);
     }
     led_set(on);
 }
 static void led_event(bool solid, uint32_t ms)
 {
+    led_bad_repeat = false;
     led_event_kind = solid ? 1UL : 2UL;
     led_event_ms = ms;
     led_event_start_cycles = now_cycles();
@@ -419,6 +460,7 @@ static void led_bad_blink(uint32_t count)
             led_event_ms) {
         return;
     }
+    led_bad_repeat = true;
     led_event_kind = 3UL;
     led_event_count = count;
     led_event_ms = count * 400UL + 1200UL;
@@ -488,7 +530,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.10";
+    "AM32_STM32C5_BOOTLOADER_V0.11";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -645,6 +687,13 @@ static bool page_blank(uint32_t page_offset)
     return true;
 }
 static uint32_t save_flash_bad_reason = 4UL;
+/* Pages erased this session (bit = page index). A
+ * page-start PROG whose data already matches flash must
+ * still erase+rewrite if the page was not erased this
+ * session, else later chunks program over old data
+ * (v0.11; configurator sends no DevicePageErase). */
+static uint32_t page_erased_mask;
+static bool write_failed_this_session;
 /* Idempotent write (fix 5): identical data ACKs at once,
  * blank page skips erase, erase only at page start.
  * Failure reason for BAD blink: 4 erase, 6 program,
@@ -668,13 +717,24 @@ static bool save_flash(const uint8_t *data, uint32_t len,
         (const uint8_t *)(uintptr_t)(FLASH_BASE + offset);
     __asm volatile ("dsb" ::: "memory");
     __asm volatile ("isb" ::: "memory");
-    if (bl_memcmp(target, data, len) == 0) return true;
+    bool page_start = (offset % PAGE_SIZE) == 0UL;
+    uint32_t page_bit = 1UL << (offset / PAGE_SIZE);
+    bool identical = bl_memcmp(target, data, len) == 0;
+    if (identical &&
+        (!page_start || (page_erased_mask & page_bit) != 0UL ||
+         page_blank(offset))) {
+        if (page_start) page_erased_mask |= page_bit;
+        return true;
+    }
 
     led_set(true);
     bool ok = true;
     save_flash_bad_reason = 4UL;
-    if ((offset % PAGE_SIZE) == 0UL && !page_blank(offset)) {
+    if (page_start && !page_blank(offset)) {
         ok = flash_erase_page(offset);
+        if (ok) page_erased_mask |= page_bit;
+    } else if (page_start) {
+        page_erased_mask |= page_bit;
     }
     uint32_t done = 0;
     while (ok && done < len) {
@@ -732,14 +792,24 @@ static bool cur_is_devinfo;
 static uint32_t continue_address;
 static bool prog_done_this_session;
 
-static void send_ack(void)     { tx_one(0x30U); }
+static void send_ack(void)
+{
+    led_bad_repeat = false;
+    tx_one(0x30U);
+}
 /* reason = BAD blink count: 3 range, 4 save fail, 5 unknown */
 static void send_bad(uint32_t reason)
 {
+    write_failed_this_session = true;
     tx_one(0xC1U);
     led_bad_blink(reason);
 }
-static void send_bad_crc(void) { tx_one(0xC2U); led_bad_blink(2UL); }
+static void send_bad_crc(void)
+{
+    write_failed_this_session = true;
+    tx_one(0xC2U);
+    led_bad_blink(2UL);
+}
 /* CRC failure: answer only inside a session. Before
  * BootInit this is DShot garbage / disconnect noise;
  * driving BAD against the FC output was the v0.5
@@ -757,6 +827,8 @@ static void session_recover(void)
 {
     if (!initialized) {
         initialized = true;
+        page_erased_mask = 0UL;
+        write_failed_this_session = false;
         led_session = true;
         led_epoch_cycles = now_cycles();
     }
@@ -768,6 +840,8 @@ static void send_device_info(void)
     tx_string(devinfo.device_info, 9UL);
     initialized = true;
     prog_done_this_session = false;
+    page_erased_mask = 0UL;
+    write_failed_this_session = false;
     led_session = true;
     led_epoch_cycles = now_cycles();
 }
@@ -844,7 +918,8 @@ static void decode(void)
              * the app (its LED pattern then looks like
              * continuous fast blink) and configurator
              * sticks at cmd_DeviceWrite. */
-            if (prog_done_this_session) {
+            if (prog_done_this_session &&
+                !write_failed_this_session) {
                 jump_to_app();
             } else {
                 send_ack();
@@ -941,6 +1016,7 @@ static void decode(void)
             uint32_t off = cur_address - FLASH_BASE;
             uint32_t page = off & ~(PAGE_SIZE - 1UL);
             if (page_blank(page) || flash_erase_page(page)) {
+                page_erased_mask |= 1UL << (page / PAGE_SIZE);
                 send_ack();
                 led_event(true, 500UL);
             } else {
@@ -996,12 +1072,16 @@ static enum rx_result rx_one(bool mid_message)
     t0 = now_cycles();
     while (sig_read()) {                     /* wait start edge */
         led_update();
-        /* v0.9: payload waits allow 50 ms gaps. The
-         * 5-bit burst-gap timeout while waiting for
-         * the first payload byte after SET_BUFFER
-         * (FC pause can exceed ~260 us) split the
-         * payload and phase-locked every retry. */
-        uint32_t gap_us = incoming_payload ? 50000UL
+        /* v0.11: first payload byte gets 12 ms (FC
+         * waits 4 ms for a SET_BUFFER ACK that never
+         * comes, then sends payload back-to-back);
+         * later payload bytes only 2 ms, so an aborted
+         * payload ends the burst promptly and the FC
+         * retry SET_ADDRESS is never consumed as
+         * payload continuation (v0.9 50 ms + resume
+         * phase-locked retries). */
+        uint32_t gap_us = incoming_payload
+                          ? (rx_count == 0UL ? 12000UL : 2000UL)
                           : 5UL * (BIT_US_X12 / 12UL);
         if (mid_message && elapsed_us(t0) > gap_us) {
             return RX_GAP;
@@ -1070,25 +1150,10 @@ static uint32_t cmd_expected_len(uint8_t cmd)
     }
 }
 
-static uint32_t payload_partial;      /* bytes kept across gaps */
-static uint32_t payload_partial_cycles;
-
 static void receive_burst(void)
 {
     rx_count = 0;
     uint32_t framing_failures = 0;
-    uint32_t resumed = 0UL;
-    if (incoming_payload && payload_partial > 0UL) {
-        if (elapsed_us(payload_partial_cycles) > 200000UL) {
-            /* stale partial payload: drop it, resync */
-            incoming_payload = false;
-            payload_partial = 0UL;
-            led_bad_blink(2UL);
-        } else {
-            rx_count = payload_partial;
-            resumed = rx_count;
-        }
-    }
     for (;;) {
         uint32_t want = incoming_payload ? payload_size + 2UL
                                          : sizeof(rx_buf);
@@ -1130,7 +1195,6 @@ static void receive_burst(void)
         }
         if (incoming_payload && rx_count >= payload_size + 2UL) {
             decode();
-            payload_partial = 0UL;
             prev_start_valid = false;
             return;
         }
@@ -1139,17 +1203,14 @@ static void receive_burst(void)
     if (incoming_payload) {
         if (rx_count >= payload_size + 2UL) {
             decode();
-            payload_partial = 0UL;
-        } else if (rx_count > 0UL) {
-            /* payload split by a gap: keep the partial
-             * bytes and resume on the next burst instead
-             * of failing CRC on a truncated payload. */
-            if (rx_count > resumed) {
-                payload_partial_cycles = now_cycles();
-            }
-            payload_partial = rx_count;
         } else {
-            payload_partial = 0UL;
+            /* Incomplete payload (v0.11): discard, never
+             * resume -- a retry SET_ADDRESS must be
+             * parsed as a command, not payload. BAD CRC
+             * lets the FC fail fast instead of timing
+             * out. */
+            incoming_payload = false;
+            if (initialized) send_bad_crc();
         }
     } else if (rx_count > 0UL) {
         decode();

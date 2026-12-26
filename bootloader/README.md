@@ -242,3 +242,30 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   6=program、7=verify）。clang -Werror + lld link
   通過（.text 0x158b、.file_name 0x0800DFE0），未
   arm-none-eabi-gcc build、未上板。
+- v0.11（2026-12-26，v0.10 上板仍卡 cmd_DeviceWrite 1%；
+  影片 LED 分析：100/100 ms ×6 是 app v0.10 開機標記，
+  舊 app 還在、板子已跳進 app，BAD 次數看不到）：修兩個
+  寫入 bug。(1) page 首 chunk 資料與 flash 相同就快速
+  ACK、不 erase；configurator writeHex 不送
+  DevicePageErase（官方 four_way.ts 核對），bootloader
+  必須在 PROG 時 erase。重刷同一版 app 時首 chunk 相同、
+  後續不同 chunk 直接 program 在舊資料上，每次 retry
+  都 program/ECC 失敗。改 page 首 chunk 除非本 session
+  已 erase 該 page（mask），一律 erase+重寫，retry 仍
+  冪等；Betaflight BL_WriteFlash ACK 窗口是 500 ms
+  （serial_4way_avrootloader.c），不是約 40 ms，
+  erase+256 B 放得下。(2) partial payload 保留續收會把
+  retry 的 SET_ADDRESS 吃成 payload 延續、相位鎖死；
+  改 payload 首 byte 等 12 ms（FC 在 SET_BUFFER 後等
+  4 ms 無 ACK）、後續 byte gap 只容許 2 ms，不完整
+  payload 直接丟棄+BAD CRC、不續收。診斷：BAD 慢閃
+  次數重複播放到下一個 ACK 為止；本 session 有寫入
+  失敗時 CMD_RUN 不跳 app，失敗次數留在 LED 上可數。
+  等待燈改每秒六短閃作 v0.11 標記，版本字串 V0.11、
+  EEPROM byte 2 = 11。判讀：ST-LINK 燒 bootloader.hex
+  （每秒六短閃 = v0.11），configurator 重新 connect 後
+  刷 app.hex 應過 1% 連續跑。若仍卡，LED 會重複播
+  BAD 次數（2=CRC、3=範圍、4=erase、5=未知、
+  6=program、7=verify，計數後 1.2 秒暗 pause），
+  數次數回報；不會再跳 app 蓋掉。clang -Werror + lld
+  link 通過，未 arm-none-eabi-gcc build、未上板。

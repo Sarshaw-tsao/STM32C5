@@ -103,3 +103,10 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   錯誤/未知仍沉默，CMD_RUN 門檻不變，streaming
   decode pre-session 啟用。等待每秒五短閃。
   clang+lld 通過，未上板。
+- 2026-12-26：bootloader v0.10 上板仍卡
+  cmd_DeviceWrite 1%。影片 LED 分析：100/100 ms ×6
+  是 app v0.10 開機標記（舊 app 還在、已跳進 app）。
+  v0.11 修 page 首 chunk 相同資料跳過 erase（後續
+  chunk program 在舊資料上失敗）與 partial payload
+  續收相位鎖死；BAD 次數重複播放、寫入失敗不跳
+  app。等待燈每秒六短閃。clang+lld 通過，未上板。
