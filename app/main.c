@@ -133,12 +133,17 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.5";
+static const char app_version[] = "AM32_STM32C5_APP_V0.6";
 
-/* File name at 0x0800DFE0 (32 B, 64K layout): AM32
- * configurator parses the .hex for this record and
- * rejects the image ("File name not found in hex")
- * when absent -- v0.3 hex had no section there. */
+/* File name at 0x0800DFE0 (32 B, 64K layout, official
+ * AM32 position EEPROM-32, NUL-padded): configurator
+ * parses the .hex for this record. v0.4/v0.5 had it yet
+ * still failed: borrowed signature 0x1506 has
+ * flash_offset 0 in the official configurator, so it
+ * looks at hex address 0xDFE0, not 0x0800DFE0. The
+ * Makefile therefore rebases app.hex to offset 0 for
+ * the configurator (app-stlink.hex keeps 0x0800xxxx).
+ * Name must match bootloader/main.c exactly. */
 __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 

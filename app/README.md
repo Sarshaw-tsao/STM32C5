@@ -82,3 +82,5 @@ configurator CMD_RUN 或直接以 app 向量啟動驗證；
 
 - v0.4: .file_name record at 0x0800DFE0 (32 B, "STM32C5") added; v0.3 hex lacked it and configurator rejected write ("File name not found in hex").
 - v0.5: remove ". = 0x0800E000" from .file_name in linker script; GNU ld (arm-none-eabi-ld) adds section VMA to dot assignment inside a section, giving 0x1001BFE0 outside FLASH (v0.4 compile failed on KKo machine; lld linked it locally). file_name[32] already fills the 32 B record; ASSERT added.
+
+- v0.6: app.hex 改 --change-addresses=-0x08000000 rebased offset 0（signature 0x1506 flash_offset=0，configurator 在 hex 0xDFE0 找 file name，v0.5 的 0x0800DFE0 找不到）；app-stlink.hex 保留絕對位址給 ST-LINK。版本字串 V0.6。configurator 請選 app.hex，不要選 app-stlink.hex。

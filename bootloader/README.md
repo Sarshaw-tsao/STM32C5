@@ -1,4 +1,4 @@
-# STM32C5 AM32 Bootloader v0.2 read/write 驗證版（PA15 bitbang 單線）
+# STM32C5 AM32 Bootloader v0.3 file name/version 版（PA15 bitbang 單線）
 
 2026-12-26。最小 LED 映像已上板驗證（約 1 Hz，tick /
 HSIDIV3 48 MHz 成立），v0.1 上板後 configurator
@@ -91,3 +91,5 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   （暫存器 offset 與位元），鏡像
   https://docs.dirba.io/rm0522-stm32c5/06-embedded-flash-memory-flash/
   正式版以 ST 官網 RM0522 為準。
+
+- v0.3: 補 .file_name 32 B 記錄（0x0800DFE0，"STM32C5"，官方 AM32 位置 EEPROM-32）與 version（版本字串 0x08003F00 + EEPROM byte 2 = 3，官方 bootloader 擁有該 byte）。等待燈改每秒亮 300 ms 作 v0.3 標記。bootloader.hex（ST-LINK）含 file name seed；bootloader.bin 排除 .file_name，不覆蓋 app 區。判讀：先 ST-LINK 燒 bootloader.hex，再 configurator 刷 app 的 app.hex（offset 0 版），不應再報 File name not found。

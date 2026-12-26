@@ -40,3 +40,14 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
 - 下一步：app v0.2 上板判燈號 → TIM2_CH1 capture
   + 雙向 telemetry → settings 結構 →
   gate/comparator 定案後進功率級；signature 定案。
+
+- 2026-12-26：app v0.5 hex 仍被 configurator 拒寫
+  （File name not found）。根因：借用 signature 0x1506
+  在官方 configurator 的 flash_offset = 0，它在 hex
+  位址 0xDFE0 找 file name，我們的 hex 在 0x0800DFE0。
+  Bootloader v0.3 + app v0.6：兩邊都帶 .file_name
+  32 B 記錄（+0xDFE0，"STM32C5"）與 version
+  （bootloader 版本字串 + EEPROM byte 2、app 版本
+  字串 app+0x800）；app.hex 改 rebased offset 0 給
+  configurator，app-stlink.hex 保留絕對位址。
+  未上板驗證。

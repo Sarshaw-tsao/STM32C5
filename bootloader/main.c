@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.2 read/write verification
+/* AM32 bootloader, STM32C5 v0.3 file-name/version
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -86,7 +86,9 @@
 #define PAGE_SIZE         0x2000UL           /* 8 KB */
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
-#define BOOTLOADER_VERSION 3U                /* protocol v3 */
+#define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
+#define BOOTLOADER_RELEASE_VERSION 3U        /* EEPROM byte 2, official
+                                              * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
 #define RCC_AHB2ENR  (*(volatile uint32_t *)0x44020C8CUL)
@@ -171,8 +173,8 @@ static void delay_us(uint32_t us)
 /* Polarity assumed active-high (Nucleo convention; the
  * 2026-12-26 bench report confirmed ~1 Hz but not duty).
  * Patterns stay distinguishable if inverted.
- *   waiting (no session): single 100 ms blink per second
- *                         (v0.2 version marker; v0.1 double)
+ *   waiting (no session): single 300 ms blink per second
+ *                         (v0.3 marker; v0.2 100 ms, v0.1 double)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              100/100 ms for 1 s, then session
  *   write OK:             solid on 500 ms, then session
@@ -206,7 +208,7 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 100UL;
+        on = t < 300UL;
     }
     led_set(on);
 }
@@ -262,7 +264,7 @@ static const struct __attribute__((packed)) {
     DEVINFO_MAGIC1,
     DEVINFO_MAGIC2,
     { '4', '7', '1', PIN_CODE, FLASH_SIZE_CODE, 0x06, 0x06,
-      BOOTLOADER_VERSION, 0x30 },
+      BOOTLOADER_PROTOCOL_VERSION, 0x30 },
     27, /* length = sizeof(devinfo) */
     0, /* ADDRESS_SHIFT */
     (uint16_t)APP_OFFSET,
@@ -271,6 +273,24 @@ static const struct __attribute__((packed)) {
     (uint16_t)(EEPROM_OFFSET + 48UL),
 };
 _Static_assert(sizeof(devinfo) == 27, "devinfo layout drifted");
+
+/* File name + version records (v0.3, KKo bench finding:
+ * configurator still rejected the app hex in v0.5).
+ * Official AM32: app .file_name is a 32 B record directly
+ * below EEPROM (EEPROM-32 = +0xDFE0 here), NUL-padded,
+ * and the bootloader release version lives in EEPROM
+ * byte 2 (written on EEPROM PROG below). The bootloader
+ * image also carries the same .file_name record so a
+ * ST-LINK flash of bootloader.hex seeds the name the
+ * configurator reads back before flashing the app, plus
+ * a version string pinned at the end of the bootloader
+ * region. Canonical name must match app/main.c exactly:
+ * configurator compares hex name vs device name. */
+__attribute__((section(".file_name"), used))
+static const char file_name[32] = "STM32C5";
+__attribute__((section(".bootloader_version"), used))
+static const char bootloader_version[] =
+    "AM32_STM32C5_BOOTLOADER_V0.3";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -562,6 +582,11 @@ static void decode(void)
         if (!initialized || cur_is_devinfo ||
             !writable(cur_address - FLASH_BASE, payload_size)) {
             send_bad(); return;
+        }
+        if (cur_address == FLASH_BASE + EEPROM_OFFSET &&
+            payload_size > 2UL) {
+            /* official AM32: bootloader owns EEPROM byte 2 */
+            payload_buf[2] = (uint8_t)BOOTLOADER_RELEASE_VERSION;
         }
         if (save_flash(payload_buf, payload_size,
                        cur_address - FLASH_BASE)) {
