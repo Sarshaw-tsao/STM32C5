@@ -93,3 +93,16 @@ PA15（morpho CN7-17），與 FC 共地。不自動跳 app：
   正式版以 ST 官網 RM0522 為準。
 
 - v0.3: 補 .file_name 32 B 記錄（0x0800DFE0，"STM32C5"，官方 AM32 位置 EEPROM-32）與 version（版本字串 0x08003F00 + EEPROM byte 2 = 3，官方 bootloader 擁有該 byte）。等待燈改每秒亮 300 ms 作 v0.3 標記。bootloader.hex（ST-LINK）含 file name seed；bootloader.bin 排除 .file_name，不覆蓋 app 區。判讀：先 ST-LINK 燒 bootloader.hex，再 configurator 刷 app 的 app.hex（offset 0 版），不應再報 File name not found。
+
+- v0.4（2026-12-26，燒錄 app 卡 1%）：ERASE_FLASH 改真 erase
+  （cur_address 所在 page，blank 跳過），page erase 不再只能
+  落在 PROG 的 ~40 ms ACK 窗口內（PROG page 起始 erase 保留
+  作 fallback）；BAD 三閃改非阻塞（舊版 blocking 480 ms 會
+  吃掉 FC retry）；所有 TX 前等線 idle-high 穩定 700 µs，
+  遲到 ACK 不撞 FC retry burst；PROG 成功只更新
+  continue_address、cur_address 不動，FC 重送 PROG 仍命中
+  相同資料快速 ACK。等待燈改每秒亮 200 ms 作 v0.4 標記，
+  版本字串 V0.4、EEPROM byte 2 = 4。判讀：ST-LINK 燒
+  bootloader.hex（每秒亮 200 ms = v0.4），再 configurator
+  刷 app.hex；進度應過 1% 連續跑，page 邊界短暫停頓正常。
+  clang -Werror + lld link 通過，未 arm-gcc build、未上板。

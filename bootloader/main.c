@@ -1,4 +1,4 @@
-/* AM32 bootloader, STM32C5 v0.3 file-name/version
+/* AM32 bootloader, STM32C5 v0.4 prog/erase/ack fix
  * (register-direct, no HAL).
  *
  * Target: NUCLEO-C562RE (STM32C562RET6) now, STM32C532EB
@@ -55,8 +55,15 @@
  * Deviations, deliberate for bench discrimination:
  *   - No auto-jump to app. Stays in bootloader until
  *     CMD_RUN (jumps only if app vector looks valid).
- *   - ERASE_FLASH is a no-op ACK; erase happens when a
- *     PROG write starts an 8 KB page (upstream invariant).
+ *   - v0.4 (2026-12-26, app flash stuck at 1%):
+ *     ERASE_FLASH now really erases the page at
+ *     cur_address (blank page skipped), so page erase
+ *     can happen outside the ~40 ms PROG ACK window;
+ *     PROG page-start erase remains only as fallback.
+ *     BAD triple-blink is non-blocking (was 480 ms of
+ *     deaf RX eating FC retries), and every TX first
+ *     waits for the line to sit idle-high 700 us so a
+ *     late ACK cannot collide with an FC retry burst.
  *
  * Register facts: GPIOA 0x42020000, RCC 0x44020C00,
  * RCC_AHB2ENR +0x08C bit0 GPIOAEN, GPIO MODER +0x00 /
@@ -87,7 +94,7 @@
 #define PIN_CODE          0x0FU              /* PA15: A=0, pin 15 */
 #define FLASH_SIZE_CODE   0x15U              /* borrowed, see header */
 #define BOOTLOADER_PROTOCOL_VERSION 3U       /* deviceInfo byte 8 */
-#define BOOTLOADER_RELEASE_VERSION 3U        /* EEPROM byte 2, official
+#define BOOTLOADER_RELEASE_VERSION 4U        /* EEPROM byte 2, official
                                               * AM32 version.h role */
 
 /* ---- registers ------------------------------------------------- */
@@ -173,8 +180,8 @@ static void delay_us(uint32_t us)
 /* Polarity assumed active-high (Nucleo convention; the
  * 2026-12-26 bench report confirmed ~1 Hz but not duty).
  * Patterns stay distinguishable if inverted.
- *   waiting (no session): single 300 ms blink per second
- *                         (v0.3 marker; v0.2 100 ms, v0.1 double)
+ *   waiting (no session): single 200 ms blink per second
+ *                         (v0.4 marker; v0.3 300 ms, v0.2 100 ms)
  *   session active:       500 ms on / 500 ms off
  *   read OK:              100/100 ms for 1 s, then session
  *   write OK:             solid on 500 ms, then session
@@ -187,7 +194,7 @@ static bool led_session;
 static uint32_t led_epoch_cycles;
 static uint32_t led_event_start_cycles;
 static uint32_t led_event_ms;      /* 0 = no event */
-static bool led_event_solid;       /* write OK vs read OK */
+static uint32_t led_event_kind;    /* 1 solid, 2 fast, 3 bad x3 */
 static void led_set(bool on)
 {
     GPIO_BSRR = on ? (1UL << LED_PIN) : (1UL << (LED_PIN + 16UL));
@@ -197,7 +204,13 @@ static void led_update(void)
     if (led_event_ms != 0UL) {
         uint32_t e = elapsed_us(led_event_start_cycles) / 1000UL;
         if (e < led_event_ms) {
-            led_set(led_event_solid || (e / 100UL) % 2UL == 0UL);
+            if (led_event_kind == 1UL) {
+                led_set(true);
+            } else if (led_event_kind == 3UL) {
+                led_set((e / 80UL) % 2UL == 0UL);
+            } else {
+                led_set((e / 100UL) % 2UL == 0UL);
+            }
             return;
         }
         led_event_ms = 0UL;
@@ -208,24 +221,26 @@ static void led_update(void)
     if (led_session) {
         on = t < 500UL;
     } else {
-        on = t < 300UL;
+        on = t < 200UL;
     }
     led_set(on);
 }
 static void led_event(bool solid, uint32_t ms)
 {
-    led_event_solid = solid;
+    led_event_kind = solid ? 1UL : 2UL;
     led_event_ms = ms;
     led_event_start_cycles = now_cycles();
     led_set(true);
 }
+/* Non-blocking (v0.4): the old blocking 480 ms triple
+ * blink deafened RX while the FC retried, turning one
+ * late ACK into a stuck-at-1% loop. */
 static void led_bad_blink(void)
 {
-    for (int i = 0; i < 3; i++) {
-        led_set(true);  delay_us(80000UL);
-        led_set(false); delay_us(80000UL);
-    }
-    led_epoch_cycles = now_cycles();
+    led_event_kind = 3UL;
+    led_event_ms = 480UL;
+    led_event_start_cycles = now_cycles();
+    led_set(true);
 }
 static void fault_blink(void)
 {
@@ -290,7 +305,7 @@ __attribute__((section(".file_name"), used))
 static const char file_name[32] = "STM32C5";
 __attribute__((section(".bootloader_version"), used))
 static const char bootloader_version[] =
-    "AM32_STM32C5_BOOTLOADER_V0.3";
+    "AM32_STM32C5_BOOTLOADER_V0.4";
 
 /* ---- signal pin ------------------------------------------------ */
 static bool sig_read(void)
@@ -334,8 +349,27 @@ static void tx_byte(uint8_t data)
     GPIO_BSRR = (1UL << SIG_PIN);            /* stop bit high */
     /* caller holds stop 1 bit time (fix 4) */
 }
+/* Wait until the line has sat idle-high for 700 us
+ * (just over one 19200 byte time) before driving it,
+ * max 5 ms. A PROG that overran the FC ~40 ms ACK
+ * window finishes while the FC may be retransmitting;
+ * driving the ACK into that burst corrupts both. */
+static void wait_line_idle(void)
+{
+    uint32_t t0 = now_cycles();
+    uint32_t stable_since = t0;
+    while (elapsed_us(t0) < 5000UL) {
+        if (!sig_read()) {
+            stable_since = now_cycles();
+        } else if (elapsed_us(stable_since) >= 700UL) {
+            return;
+        }
+        led_update();
+    }
+}
 static void tx_string(const uint8_t *data, uint32_t len)
 {
+    wait_line_idle();
     sig_output_high();
     delay_us(BIT_US_X12 / 12UL);             /* turnaround idle */
     for (uint32_t i = 0; i < len; i++) {
@@ -427,6 +461,15 @@ static bool flash_program_128(uint32_t addr, const uint8_t *data16)
     flash_clear_errors();
     return ok;
 }
+static bool page_blank(uint32_t page_offset)
+{
+    const uint32_t *w = (const uint32_t *)(const void *)
+        (uintptr_t)(FLASH_BASE + page_offset);
+    for (uint32_t i = 0; i < PAGE_SIZE / 4UL; i++) {
+        if (w[i] != 0xFFFFFFFFUL) return false;
+    }
+    return true;
+}
 /* Idempotent write (fix 5): identical data ACKs at once,
  * blank page skips erase, erase only at page start. */
 static bool save_flash(const uint8_t *data, uint32_t len,
@@ -441,13 +484,8 @@ static bool save_flash(const uint8_t *data, uint32_t len,
 
     led_set(true);
     bool ok = true;
-    if ((offset % PAGE_SIZE) == 0UL) {
-        bool blank = true;
-        const uint32_t *w = (const uint32_t *)(const void *)target;
-        for (uint32_t i = 0; i < PAGE_SIZE / 4UL; i++) {
-            if (w[i] != 0xFFFFFFFFUL) { blank = false; break; }
-        }
-        if (!blank) ok = flash_erase_page(offset);
+    if ((offset % PAGE_SIZE) == 0UL && !page_blank(offset)) {
+        ok = flash_erase_page(offset);
     }
     uint32_t done = 0;
     while (ok && done < len) {
@@ -590,6 +628,11 @@ static void decode(void)
         }
         if (save_flash(payload_buf, payload_size,
                        cur_address - FLASH_BASE)) {
+            /* cur_address stays put: an FC PROG retry after
+             * a lost ACK must rewrite the same chunk and
+             * hit the identical-data fast ACK. Only the
+             * CONTINUE magic advances. */
+            continue_address = cur_address + payload_size;
             send_ack();
             led_event(true, 500UL);   /* write OK */
         } else {
@@ -642,7 +685,21 @@ static void decode(void)
             !writable(cur_address - FLASH_BASE, 1UL)) {
             send_bad(); return;
         }
-        send_ack(); /* no-op; erase at page-start PROG */
+        /* v0.4: really erase here, outside the PROG ACK
+         * window. Blank page ACKs at once (idempotent
+         * retry). PROG page-start erase is the fallback
+         * for hosts that never send ERASE_FLASH. */
+        {
+            uint32_t page = (cur_address - FLASH_BASE) &
+                            ~(PAGE_SIZE - 1UL);
+            led_set(true);
+            if (page_blank(page) || flash_erase_page(page)) {
+                send_ack();
+                led_event(true, 500UL);
+            } else {
+                send_bad();
+            }
+        }
         return;
     case CMD_READ_FLASH: {
         if (rx_count < 4UL || !check_crc(rx_buf, 2UL)) {

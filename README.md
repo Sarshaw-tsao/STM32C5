@@ -51,3 +51,8 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   字串 app+0x800）；app.hex 改 rebased offset 0 給
   configurator，app-stlink.hex 保留絕對位址。
   未上板驗證。
+- 2026-12-26：燒錄 app 卡 1%。Bootloader v0.4：
+  ERASE_FLASH 真 erase（blank 跳過）、BAD 三閃非阻塞、
+  TX 前等線 idle 700 µs 防遲到 ACK 撞 FC retry、
+  PROG 冪等 retry 不變。等待燈每秒亮 200 ms。
+  clang+lld 通過，未上板。
