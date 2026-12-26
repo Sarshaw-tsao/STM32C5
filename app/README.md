@@ -79,3 +79,5 @@ configurator CMD_RUN 或直接以 app 向量啟動驗證；
 - 下一階段順序建議：上板判 LED/DShot → TIM2_CH1
   capture + 雙向 telemetry → settings 結構與寫入 →
   gate/comparator 腳位定案後才進功率級。
+
+- v0.4: .file_name record at 0x0800DFE0 (32 B, "STM32C5") added; v0.3 hex lacked it and configurator rejected write ("File name not found in hex").

@@ -133,7 +133,14 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.3";
+static const char app_version[] = "AM32_STM32C5_APP_V0.4";
+
+/* File name at 0x0800DFE0 (32 B, 64K layout): AM32
+ * configurator parses the .hex for this record and
+ * rejects the image ("File name not found in hex")
+ * when absent -- v0.3 hex had no section there. */
+__attribute__((section(".file_name"), used))
+static const char file_name[32] = "STM32C5";
 
 /* ---- settings page: presence check only in v0.2 -------- */
 static bool settings_present(void)

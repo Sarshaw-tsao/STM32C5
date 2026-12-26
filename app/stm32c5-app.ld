@@ -6,7 +6,7 @@ ENTRY(reset_handler)
 
 MEMORY
 {
-    FLASH (rx)  : ORIGIN = 0x08004000, LENGTH = 40K - 32
+    FLASH (rx)  : ORIGIN = 0x08004000, LENGTH = 40K
     RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 64K
 }
 
@@ -47,6 +47,14 @@ SECTIONS
         *(COMMON)
         _ebss = .;
     } > RAM
+
+    /* file name record at 0x0800DFE0, 32 B: configurator
+     * requires it in the hex (AM32 FILE_NAME region) */
+    .file_name 0x0800DFE0 :
+    {
+        KEEP(*(.file_name))
+        . = 0x0800E000;
+    } > FLASH
 
     /DISCARD/ :
     {
