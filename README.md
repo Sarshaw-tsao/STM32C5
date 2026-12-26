@@ -112,3 +112,4 @@ STM32G071 支援可作移植母本（C5 是新系列、HAL2，無 HAL1，
   app。等待燈每秒六短閃。clang+lld 通過，未上板。
 - 2026-12-26：Bootloader v0.11 上板寫入已通（KKo 回報，寫入時 LED 長亮）。App v0.11：DShot300 提高油門 LED 沒變化，判讀 GPIO polling IDR 延遲漏 0.83µs 低電平，改 TIM2_CH1 雙通道硬體 capture（CCR1 上升/CCR2 下降同映射 TI1，PA15 AF1，RM0522 base/offset 查證），TIM2 無邊沿 fallback v0.10 polling；修 LED ms CYCCNT wrap 凍結、比例改非線性；開機 60ms×8。clang+lld 通過，未上板。
 - 2026-12-26：App v0.11 上板 DShot 油門 2000 影片 LD1 恆定微亮無可見閃爍。判讀 permille ~976 半週期 ~25ms = 20Hz aliasing 成半亮度，顯示不可讀。App v0.12：半週期 400→100ms（最高 5Hz）、blip 只在油門 0、LED ms 餘數保留、開機 50ms×10。clang+lld 通過，未上板。
+- 2026-12-26：App v0.12 上板影片 LD1 仍恆定微亮無不同反應。查出 v0.10 極性無關解碼為假：反相（bidir idle-high）線低脈寬使每位元判反、CRC 全拒。App v0.13：decode 試正常+反相候選（idle 電平定優先序）、LED 改 duty-cycle 編碼（油門 2000 每秒亮約 880ms）、TIM2 久無幀時每 32 burst 混一 GPIO burst、開機 40ms×12。host 模擬+clang/lld 通過，未上板。

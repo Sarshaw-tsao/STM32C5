@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.12 bench bring-up
+/* AM32 app firmware, STM32C5 v0.13 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -149,7 +149,7 @@ void NMI_Handler(void)        { fault_blink(); }
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.12";
+static const char app_version[] = "AM32_STM32C5_APP_V0.13";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -271,6 +271,7 @@ static uint32_t cap_edges[64];
 static volatile uint32_t dbg_burst_edges;
 static volatile uint32_t dbg_align_start;
 static volatile uint32_t dbg_idle_high;
+static volatile uint32_t dbg_inverted;
 static void decode_pwm_pulse(uint32_t rise, uint32_t fall)
 {
     uint32_t us = (fall - rise) / CYCLES_PER_US;
@@ -309,17 +310,43 @@ static bool decode_dshot_at(int start)
         if (high * 1500UL > total * 56UL)
             frame |= 1U;
     }
-    uint16_t value = (uint16_t)(frame >> 4);
-    uint16_t crc = (uint16_t)(frame & 0xFU);
-    uint16_t calc = (uint16_t)(
-        (value ^ (value >> 4) ^ (value >> 8)) & 0xFU);
-    if (crc == calc) {
-        last_bidir_crc = false;
-    } else if (crc == (uint16_t)(~calc & 0xFU)) {
-        last_bidir_crc = true;
-    } else {
-        return false;
+    /* v0.13: try BOTH line polarities. v0.10 claimed
+     * polarity-agnostic decode, but that was wrong:
+     * on an inverted (bidirectional-DShot, idle-high)
+     * line the measured segment is the LOW pulse --
+     * bit-1 low = 25% of period, bit-0 low = 62.5% --
+     * so the 56% threshold classifies every bit
+     * inverted and CRC always rejects. The inverted
+     * candidate is therefore ~frame. Normal candidate
+     * first, then inverted; each with normal and
+     * bidirectional-inverted CRC. */
+    uint16_t value = 0;
+    bool ok = false;
+    /* Order by measured idle level: at throttle
+     * extremes the wrong candidate is also CRC-valid
+     * (inverted throttle-0 frame reads as 0xFFFF,
+     * a valid throttle-2047 frame), so the idle
+     * level must break the tie. dbg_idle_high is set
+     * by both capture paths before decode. */
+    for (int k = 0; k < 2 && !ok; k++) {
+        int inv = (int)(dbg_idle_high & 1UL) ^ k;
+        uint16_t cand = inv ? (uint16_t)~frame : frame;
+        uint16_t v = (uint16_t)(cand >> 4);
+        uint16_t crc = (uint16_t)(cand & 0xFU);
+        uint16_t calc = (uint16_t)(
+            (v ^ (v >> 4) ^ (v >> 8)) & 0xFU);
+        if (crc == calc) {
+            last_bidir_crc = false; ok = true;
+        } else if (crc == (uint16_t)(~calc & 0xFU)) {
+            last_bidir_crc = true; ok = true;
+        }
+        if (ok) {
+            value = v;
+            dbg_inverted = (uint32_t)inv;
+        }
     }
+    if (!ok)
+        return false;
     uint16_t throttle = (uint16_t)(value >> 1);
     last_telemetry_req = (value & 1U) != 0U;
     uint16_t permille = throttle <= 47U ? 0U :
@@ -586,34 +613,20 @@ static void led_update(void)
         return;
     }
     if (fresh_frame && throttle_permille > 0U) {
-        /* Blink rate proportional to value (below).
-         * Turning the PWM/throttle up must visibly
-         * speed the blink up. */
-        /* Nonlinear: half-period 400 ms at permille 0
-         * to 100 ms at 1000, steep at the low end so a
-         * small throttle increase is visible.
-         * v0.11 went to 25 ms half-period at full
-         * throttle = 20 Hz flicker: bench video at
-         * DShot 2000 (permille ~976, half ~25 ms)
-         * showed LD1 as constant dim green, no visible
-         * blink -- 20 Hz aliases with the eye/camera
-         * and reads as half-brightness. 100 ms half
-         * (5 Hz) is the fastest clearly countable
-         * blink; the value is still readable across
-         * the range (400 ms at ~0, ~175 ms at 500,
-         * 100 ms at 1000). */
-        uint32_t inv = 1000UL - throttle_permille;
-        uint32_t half = 100UL + inv * inv * 300UL / 1000000UL;
-        /* Toggle accumulator, not absolute ms/half
-         * phase: a value change takes effect on the
-         * next toggle instead of jumping phase. */
-        static uint32_t last_toggle_ms;
-        static bool led_on;
-        if (ms - last_toggle_ms >= half) {
-            last_toggle_ms = ms;
-            led_on = !led_on;
-        }
-        led_set(led_on);
+        /* v0.13 duty-cycle encoding, 1 s cycle:
+         * on-time 100 ms at permille ~0 to 900 ms at
+         * 1000. v0.12 bench video (3.1 s, 30 fps,
+         * LD1 measured frame by frame) still showed
+         * constant dim, no 5 Hz blink -- either decode
+         * never succeeded (inverted-line bug above)
+         * or the blink-rate display aliased again.
+         * Duty encoding cannot alias: throttle 2000
+         * (~976 permille) = LED bright ~880 ms, dark
+         * ~120 ms each second; half throttle = half
+         * bright. Readable by eye and on video. */
+        uint32_t on_ms = 100UL
+            + (uint32_t)throttle_permille * 800UL / 1000UL;
+        led_set((ms % 1000UL) < on_ms);
     } else if (fresh_frame && dbg_mode == 1UL) {
         led_set(true);          /* DShot, throttle 0 */
     } else if (fresh_frame) {
@@ -686,11 +699,11 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.12 marker: 50 ms on/off x10 (v0.11 was
-     * 60 ms x8) so the flashed image is provable. */
-    for (int i = 0; i < 10; i++) {
-        led_set(true);  delay_us(50000UL);
-        led_set(false); delay_us(50000UL);
+    /* v0.13 marker: 40 ms on/off x12 (v0.12 was
+     * 50 ms x10) so the flashed image is provable. */
+    for (int i = 0; i < 12; i++) {
+        led_set(true);  delay_us(40000UL);
+        led_set(false); delay_us(40000UL);
     }
 
     if (!settings_present()) {
@@ -702,8 +715,22 @@ int main(void)
 
     {
         uint32_t last_led = now_cycles();
+        uint32_t burst_count = 0;
         for (;;) {
-            int n = capture_burst_tim();
+            /* v0.13: if TIM2 captures edges but no
+             * frame has decoded recently, take every
+             * 32nd burst via GPIO polling instead, so
+             * a TIM2-specific fault (AF, capture
+             * mapping) cannot lock decode out forever.
+             * IDR is readable with PA15 in AF mode. */
+            bool stale = !have_frame ||
+                elapsed_us(last_frame_cycles) > 500000UL;
+            int n;
+            if (stale && dbg_tim_edges > 0UL &&
+                (burst_count++ & 31UL) == 31UL)
+                n = capture_burst_gpio();
+            else
+                n = capture_burst_tim();
             if (n == 0 && dbg_tim_edges == 0UL) {
                 /* TIM2 path never produced an edge:
                  * fall back to v0.10 GPIO polling so a
