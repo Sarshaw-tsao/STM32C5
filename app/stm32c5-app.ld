@@ -25,10 +25,10 @@ SECTIONS
         *(.rodata*)
     } > FLASH
 
-    /* version string pinned at app+0xC00 = 0x08004C00
+    /* version string pinned at app+0x1000 = 0x08005000
      * (moved +0x400 v0.2, +0x800 v0.7: .text outgrew
      * each; v0.8 .text ends past +0x800) */
-    .app_version 0x08004C00 :
+    .app_version 0x08005000 :
     {
         KEEP(*(.app_version))
     } > FLASH

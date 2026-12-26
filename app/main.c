@@ -1,4 +1,4 @@
-/* AM32 app firmware, STM32C5 v0.13 bench bring-up
+/* AM32 app firmware, STM32C5 v0.14 bench bring-up
  * (register-direct, no HAL, no patch -- copy-over folder).
  *
  * Target: NUCLEO-C562RE now, STM32C532EB product later,
@@ -67,6 +67,15 @@
 #define GPIO_BSRR    (*(volatile uint32_t *)(GPIOA_BASE + 0x18UL))
 
 #define GPIO_AFRH    (*(volatile uint32_t *)(GPIOA_BASE + 0x24UL))
+/* NUCLEO-C562RE user button B1 = PC13 (active-low,
+ * internal pull-up). C532EB UFQFPN24 does not bond
+ * PC13: build product image with -DSTM32C532EB to
+ * compile the button out entirely. */
+#define GPIOC_BASE   0x42020800UL
+#define GPIOC_MODER  (*(volatile uint32_t *)(GPIOC_BASE + 0x00UL))
+#define GPIOC_PUPDR  (*(volatile uint32_t *)(GPIOC_BASE + 0x0CUL))
+#define GPIOC_IDR    (*(volatile uint32_t *)(GPIOC_BASE + 0x10UL))
+#define BTN_PIN 13UL
 /* TIM2 input capture (RM0522 Table 3: TIM2 base
  * 0x40000000; Table 327 register offsets; RCC_APB1LENR
  * offset 0x09C bit 0 TIM2EN, RCC base 0x44020C00 from
@@ -144,12 +153,12 @@ void MemManage_Handler(void)  { fault_blink(); }
 void UsageFault_Handler(void) { fault_blink(); }
 void NMI_Handler(void)        { fault_blink(); }
 
-/* Version marker at app+0xC00 (0x08004C00; moved from
+/* Version marker at app+0x1000 (0x08005000; moved from
  * +0x400/+0x800 as .text outgrew each), same idea as
  * APESCN FLASH_VERSION: configurator/tooling can find it
  * without running the app. */
 __attribute__((section(".app_version"), used))
-static const char app_version[] = "AM32_STM32C5_APP_V0.13";
+static const char app_version[] = "AM32_STM32C5_APP_V0.14";
 
 /* File name at 0x0800DFE0 (32 B, 64K layout, official
  * AM32 position EEPROM-32, NUL-padded): configurator
@@ -268,6 +277,7 @@ static bool decode_success(uint32_t mode, uint16_t permille)
  *     dbg_frame_count/dbg_fail_count/dbg_burst_edges/
  *     dbg_align_start are debugger-visible. */
 static uint32_t cap_edges[64];
+static uint8_t cap_rising[64]; /* AM32-style: keep edge polarity */
 static volatile uint32_t dbg_burst_edges;
 static volatile uint32_t dbg_align_start;
 static volatile uint32_t dbg_idle_high;
@@ -293,60 +303,56 @@ static void decode_pwm_pulse(uint32_t rise, uint32_t fall)
 
 /* Try to decode 32 edges starting at cap_edges[start]
  * as one DShot frame. No division except on success. */
+/* v0.14 AM32-main-style decode: AM32 does not burst-
+ * guess polarity; its timer/DMA input capture records
+ * timestamped edges of known polarity, measures the
+ * ACTIVE pulse width of each bit, classifies against
+ * the bit period (bit-1 active = 75%, bit-0 = 37.5%),
+ * assembles 16 bits and CRC-checks (inverted CRC =
+ * bidirectional telemetry request line). Mirrored
+ * here: cap_rising[] preserves polarity from TIM2
+ * CCR1(rising)/CCR2(falling) or GPIO level; a frame
+ * must strictly alternate edges; on an inverted
+ * (idle-high) line the active pulse is the LOW
+ * segment, so bit-1 is the SHORTER segment. */
 static bool decode_dshot_at(int start)
 {
+    bool inverted = !cap_rising[start];
+    for (int i = 0; i < 32; i++) {
+        bool want_rising = inverted ? (i & 1) : !(i & 1);
+        if ((bool)cap_rising[start + i] != want_rising)
+            return false;
+    }
     uint32_t total = cap_edges[start + 30] - cap_edges[start];
-    /* 15 bit periods: DShot600 total 1200 cycles,
-     * DShot150 total 4800; accept 900..6000. */
     if (total < 900UL || total > 6000UL)
         return false;
     uint16_t frame = 0;
     for (int i = 0; i < 16; i++) {
-        uint32_t high = cap_edges[start + i * 2 + 1]
-                      - cap_edges[start + i * 2];
+        uint32_t active = cap_edges[start + i * 2 + 1]
+                        - cap_edges[start + i * 2];
+        /* sanity: active 15%..85% of one bit period
+         * (period = total/15) */
+        if (active * 1500UL < total * 15UL ||
+            active * 1500UL > total * 85UL)
+            return false;
         frame = (uint16_t)(frame << 1);
-        /* bit-1 high = 75% of period, bit-0 = 37.5%;
-         * threshold 56%: high*15*100 > total*56 */
-        if (high * 1500UL > total * 56UL)
+        /* normal: bit-1 active 75% > 56% threshold;
+         * inverted: bit-1 active (low) 25% < 44% */
+        bool bit1 = inverted
+            ? (active * 1500UL < total * 44UL)
+            : (active * 1500UL > total * 56UL);
+        if (bit1)
             frame |= 1U;
     }
-    /* v0.13: try BOTH line polarities. v0.10 claimed
-     * polarity-agnostic decode, but that was wrong:
-     * on an inverted (bidirectional-DShot, idle-high)
-     * line the measured segment is the LOW pulse --
-     * bit-1 low = 25% of period, bit-0 low = 62.5% --
-     * so the 56% threshold classifies every bit
-     * inverted and CRC always rejects. The inverted
-     * candidate is therefore ~frame. Normal candidate
-     * first, then inverted; each with normal and
-     * bidirectional-inverted CRC. */
-    uint16_t value = 0;
-    bool ok = false;
-    /* Order by measured idle level: at throttle
-     * extremes the wrong candidate is also CRC-valid
-     * (inverted throttle-0 frame reads as 0xFFFF,
-     * a valid throttle-2047 frame), so the idle
-     * level must break the tie. dbg_idle_high is set
-     * by both capture paths before decode. */
-    for (int k = 0; k < 2 && !ok; k++) {
-        int inv = (int)(dbg_idle_high & 1UL) ^ k;
-        uint16_t cand = inv ? (uint16_t)~frame : frame;
-        uint16_t v = (uint16_t)(cand >> 4);
-        uint16_t crc = (uint16_t)(cand & 0xFU);
-        uint16_t calc = (uint16_t)(
-            (v ^ (v >> 4) ^ (v >> 8)) & 0xFU);
-        if (crc == calc) {
-            last_bidir_crc = false; ok = true;
-        } else if (crc == (uint16_t)(~calc & 0xFU)) {
-            last_bidir_crc = true; ok = true;
-        }
-        if (ok) {
-            value = v;
-            dbg_inverted = (uint32_t)inv;
-        }
-    }
-    if (!ok)
-        return false;
+    uint16_t value = (uint16_t)(frame >> 4);
+    uint16_t crc = (uint16_t)(frame & 0xFU);
+    uint16_t calc = (uint16_t)(
+        (value ^ (value >> 4) ^ (value >> 8)) & 0xFU);
+    if (crc == calc) last_bidir_crc = false;
+    else if (crc == (uint16_t)(~calc & 0xFU))
+        last_bidir_crc = true;
+    else return false;
+    dbg_inverted = inverted ? 1UL : 0UL;
     uint16_t throttle = (uint16_t)(value >> 1);
     last_telemetry_req = (value & 1U) != 0U;
     uint16_t permille = throttle <= 47U ? 0U :
@@ -359,7 +365,7 @@ static bool decode_dshot_at(int start)
 static void decode_burst(int n)
 {
     dbg_burst_edges = (uint32_t)n;
-    if (n == 2) {
+    if (n == 2 && cap_rising[0] && !cap_rising[1]) {
         decode_pwm_pulse(cap_edges[0], cap_edges[1]);
         return;
     }
@@ -444,8 +450,10 @@ static int capture_burst_gpio(void)
             last_edge = now;
             last_edge_cycles = now;
             have_edge = true;
-            if (n < 64)
+            if (n < 64) {
+                cap_rising[n] = cur ? 1U : 0U;
                 cap_edges[n++] = now;
+            }
             if (n >= 64)
                 break;
         } else if ((++spin & 0xFUL) == 0UL) {
@@ -515,12 +523,12 @@ static int capture_burst_tim(void)
         if (sr & 0x6UL) {               /* CC1IF|CC2IF */
             if (sr & 0x2UL) {
                 uint32_t ts = TIM2_CCR1; /* read clears CC1IF */
-                if (n < 64) cap_edges[n++] = ts;
+                if (n < 64) { cap_rising[n]=1U; cap_edges[n++]=ts; }
                 dbg_tim_edges++;
             }
             if (sr & 0x4UL) {
                 uint32_t ts = TIM2_CCR2;
-                if (n < 64) cap_edges[n++] = ts;
+                if (n < 64) { cap_rising[n]=0U; cap_edges[n++]=ts; }
                 dbg_tim_edges++;
             }
             last_cap = DWT_CYCCNT;
@@ -543,12 +551,15 @@ static int capture_burst_tim(void)
      * runs between frames, not inside the burst). */
     for (int i = 1; i < n; i++) {
         uint32_t v = cap_edges[i];
+        uint8_t r = cap_rising[i];
         int j = i - 1;
         while (j >= 0 && (int32_t)(cap_edges[j] - v) > 0) {
             cap_edges[j + 1] = cap_edges[j];
+            cap_rising[j + 1] = cap_rising[j];
             j--;
         }
         cap_edges[j + 1] = v;
+        cap_rising[j + 1] = r;
     }
     dbg_idle_high = (GPIO_IDR & (1UL << SIG_PIN)) ? 1UL : 0UL;
     return n;
@@ -613,26 +624,22 @@ static void led_update(void)
         return;
     }
     if (fresh_frame && throttle_permille > 0U) {
-        /* v0.13 duty-cycle encoding, 1 s cycle:
-         * on-time 100 ms at permille ~0 to 900 ms at
-         * 1000. v0.12 bench video (3.1 s, 30 fps,
-         * LD1 measured frame by frame) still showed
-         * constant dim, no 5 Hz blink -- either decode
-         * never succeeded (inverted-line bug above)
-         * or the blink-rate display aliased again.
-         * Duty encoding cannot alias: throttle 2000
-         * (~976 permille) = LED bright ~880 ms, dark
-         * ~120 ms each second; half throttle = half
-         * bright. Readable by eye and on video. */
-        uint32_t on_ms = 100UL
-            + (uint32_t)throttle_permille * 800UL / 1000UL;
-        led_set((ms % 1000UL) < on_ms);
+        /* v0.14 human-countable: blink COUNT per 3 s
+         * group = 1 + permille/200 (1..6 blinks,
+         * 250 ms on/off). v0.13 duty-cycle was still
+         * not readable by eye on bench (KKo). Count
+         * the blinks: 1=just above 0, 3=~half,
+         * 6=full (DShot 2000). */
+        uint32_t count = 1UL + (uint32_t)throttle_permille / 200UL;
+        if (count > 6UL) count = 6UL;
+        uint32_t t = ms % 3000UL;
+        led_set(t < count * 500UL && (t % 500UL) < 250UL);
     } else if (fresh_frame && dbg_mode == 1UL) {
         led_set(true);          /* DShot, throttle 0 */
     } else if (fresh_frame) {
         led_set(blink_group(ms, 2UL)); /* PWM, value 0 */
     } else if (fresh_edge) {
-        led_set(blink_group(ms, 3UL)); /* decode fail */
+        led_set((ms % 200UL) < 100UL); /* fail: continuous 100/100 */
     } else {
         led_set(blink_group(ms, 1UL)); /* no edges */
     }
@@ -661,6 +668,38 @@ static const uint32_t vector_table[] = {
     (uint32_t)UsageFault_Handler,
 };
 
+/* User button PC13: press = restart app (jump to app
+ * reset handler with fresh stack; startup marker
+ * replays). Not an MCU reset, so bootloader/session
+ * state is untouched. Debounce 50 ms stable low. */
+void reset_handler(void);
+extern uint32_t _estack;
+static void button_init(void)
+{
+#ifndef STM32C532EB
+    RCC_AHB2ENR |= (1UL << 2);          /* GPIOC clock */
+    (void)RCC_AHB2ENR;
+    GPIOC_MODER &= ~(3UL << (BTN_PIN * 2UL));   /* input */
+    GPIOC_PUPDR = (GPIOC_PUPDR & ~(3UL << (BTN_PIN * 2UL)))
+                | (1UL << (BTN_PIN * 2UL));     /* pull-up */
+#endif
+}
+static void button_poll(void)
+{
+#ifndef STM32C532EB
+    static uint32_t low_since;
+    static bool timing;
+    bool low = (GPIOC_IDR & (1UL << BTN_PIN)) == 0UL;
+    if (!low) { timing = false; return; }
+    if (!timing) { timing = true; low_since = now_cycles(); return; }
+    if (elapsed_us(low_since) >= 50000UL) {
+        led_set(false);
+        __asm volatile ("msr msp, %0\n bx %1" ::
+            "r"((uint32_t)&_estack), "r"((uint32_t)reset_handler));
+        for (;;) { }
+    }
+#endif
+}
 int main(void)
 {
     RCC_AHB2ENR |= (1UL << 0);          /* GPIOA clock */
@@ -688,6 +727,7 @@ int main(void)
     GPIO_PUPDR = (GPIO_PUPDR & ~(3UL << (SIG_PIN * 2UL)))
                | (2UL << (SIG_PIN * 2UL));
     tim2_capture_init();
+    button_init();
 
     /* App-entered marker: 1.5 s solid / 0.5 s dark.
      * Absent = still in bootloader (its waiting blink is
@@ -699,11 +739,10 @@ int main(void)
      * configurator jump. 3x 1 s on / 0.3 s off is
      * hard to miss and distinct from every
      * bootloader pattern. */
-    /* v0.13 marker: 40 ms on/off x12 (v0.12 was
-     * 50 ms x10) so the flashed image is provable. */
-    for (int i = 0; i < 12; i++) {
-        led_set(true);  delay_us(40000UL);
-        led_set(false); delay_us(40000UL);
+    /* v0.14 marker: 30 ms on/off x14. */
+    for (int i = 0; i < 14; i++) {
+        led_set(true);  delay_us(30000UL);
+        led_set(false); delay_us(30000UL);
     }
 
     if (!settings_present()) {
@@ -717,6 +756,7 @@ int main(void)
         uint32_t last_led = now_cycles();
         uint32_t burst_count = 0;
         for (;;) {
+            button_poll();
             /* v0.13: if TIM2 captures edges but no
              * frame has decoded recently, take every
              * 32nd burst via GPIO polling instead, so
